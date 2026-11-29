@@ -6,6 +6,14 @@ from windows_process import hidden_options
 from workflow_paths import workflow_dir
 
 
+def uia_backend():
+    return os.environ.get('BOSS_UIA_BACKEND','uia3').strip().lower()
+
+
+def uia3_runtime():
+    return Path(__file__).resolve().parent.parent/'runtime'/'win-x64'/'python'/'python.exe'
+
+
 def resume_full_text(data, ocr_text=''):
     """Keep all candidate sections, even when the main body is empty."""
     parts=[ocr_text]+[data.get(key,'') for key in (
@@ -42,11 +50,35 @@ class WindowsAdapter:
         if done.returncode:raise RuntimeError(done.stderr[-1800:])
         return json.loads(done.stdout)
 
+    def uia3(self,*args,timeout=20):
+        command=[str(uia3_runtime()),str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
+        done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
+                            timeout=self.operation_timeout(timeout),**hidden_options())
+        if done.returncode:raise RuntimeError(done.stderr[-1800:])
+        return json.loads(done.stdout)
+
     def query(self,action,candidate=None,processed=None):
         if not getattr(self, 'recommendation_ready', False):
-            ready = self.ps('ensure-recommendation.ps1')
+            if uia_backend()!='uia2':
+                ready = self.uia3('ensure-recommendation')
+            else:
+                ready = self.ps('ensure-recommendation.ps1')
             if ready.get('state') != 'ready':raise RuntimeError('recommendation_page_not_ready')
             self.recommendation_ready = True
+        if uia_backend()!='uia2':
+            args=['query','--action',action]
+            if self.hwnd:args+=['--hwnd',str(self.hwnd)]
+            if candidate:args+=['--card-runtime',candidate['card_runtime']]
+            if processed is not None:
+                path=self.folder/'cursor.json';path.write_text(json.dumps(processed),encoding='utf-8')
+                args+=['--skip-file',str(path)]
+            try:
+                return self.uia3(*args)
+            except RuntimeError as exc:
+                if action=='Select' and 'boss_document_unavailable' in str(exc):
+                    self.operation_sleep(.2)
+                    return self.uia3(*args)
+                raise
         args=['-Action',action]
         if self.hwnd:args+=['-WindowHandle',str(self.hwnd)]
         if candidate:args+=['-CardRuntime',candidate['card_runtime']]
@@ -58,8 +90,12 @@ class WindowsAdapter:
     def invoke(self,target,action='Invoke',key=None):
         path=self.folder/('target-'+uuid.uuid4().hex+'.json');path.write_text(json.dumps(target,ensure_ascii=False),encoding='utf-8')
         try:
-            command=powershell_host.command(Path(__file__).with_name('guarded-uia-action.ps1'),'-Target',path,'-Action',action)
-            if key:command+=['-Key',key]
+            if uia_backend()!='uia2':
+                command=[str(uia3_runtime()),str(Path(__file__).with_name('uia3_engine.py')),'act','--target',str(path),'--action',action]
+                if key:command+=['--key',key]
+            else:
+                command=powershell_host.command(Path(__file__).with_name('guarded-uia-action.ps1'),'-Target',path,'-Action',action)
+                if key:command+=['-Key',key]
             try:
                 if getattr(self,'operation_deadline',None) is not None:
                     result=safe_action.dispatch(self.db,self.run,None,command,timeout=self.operation_timeout(8))
@@ -92,8 +128,12 @@ class WindowsAdapter:
             return False
         try:
             binding=json.loads(Path(path).read_text(encoding='utf-8-sig'))
-            command=powershell_host.command(Path(__file__).with_name('bind-boss-browser.ps1'),
-                '-WindowHandle',str(binding['hwnd']),'-ChatTitle',binding['chat_title'],'-OutputFile',path)
+            if uia_backend()!='uia2':
+                command=[str(uia3_runtime()),str(Path(__file__).with_name('uia3_engine.py')),'bind',
+                         '--hwnd',str(binding['hwnd']),'--chat-title',binding['chat_title'],'--output-file',path]
+            else:
+                command=powershell_host.command(Path(__file__).with_name('bind-boss-browser.ps1'),
+                    '-WindowHandle',str(binding['hwnd']),'-ChatTitle',binding['chat_title'],'-OutputFile',path)
             done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',
                                 errors='replace',timeout=20,**hidden_options())
             if done.returncode:
@@ -206,11 +246,19 @@ class WindowsAdapter:
     def _colleague(self,candidate,mode):
         if mode=='card':
             folder=self.folder/('card-'+uuid.uuid4().hex)
-            args=['-WindowHandle',str(self.hwnd),'-CandidateName',candidate['candidate_name'],'-CardRuntime',candidate['card_runtime'],'-OutputDirectory',str(folder)]
-            try:observation=self.ps('capture-card.ps1',*args)
-            except RuntimeError as exc:
-                if not any(word in str(exc) for word in ('boss_window_not_foreground','card_occluded_or_target_mismatch')):raise
-                observation=self.ps('capture-card.ps1',*args,'-NoImage')
+            if uia_backend()!='uia2':
+                args=['capture-card','--hwnd',str(self.hwnd),'--candidate-name',candidate['candidate_name'],
+                      '--card-runtime',candidate['card_runtime'],'--output-directory',str(folder)]
+                try:observation=self.uia3(*args)
+                except RuntimeError as exc:
+                    if not any(word in str(exc) for word in ('capture_window_not_visible','capture_region_occluded','card_occluded_or_target_mismatch')):raise
+                    observation=self.uia3(*args,'--no-image')
+            else:
+                args=['-WindowHandle',str(self.hwnd),'-CandidateName',candidate['candidate_name'],'-CardRuntime',candidate['card_runtime'],'-OutputDirectory',str(folder)]
+                try:observation=self.ps('capture-card.ps1',*args)
+                except RuntimeError as exc:
+                    if not any(word in str(exc) for word in ('boss_window_not_foreground','card_occluded_or_target_mismatch')):raise
+                    observation=self.ps('capture-card.ps1',*args,'-NoImage')
             self.observations[candidate['candidate_id']]=(observation,folder/'card.uia.json',folder/'card.png')
             return dict(observation['card']['coworker_contact'],image=str(folder/'card.png'),uia_json=str(folder/'card.uia.json'),image_saved=observation.get('image_saved',False))
         observation=dict(state='unavailable',evidence='coworker_tab_not_confirmed')
@@ -221,7 +269,10 @@ class WindowsAdapter:
             if tab['state']=='found' and not tab['match']['selected'] and tab['match'].get('target'):
                 self.invoke(tab['match']['target']);self.operation_sleep(.25);tab=self.query('CoworkerTab')
             if tab['state']=='found' and tab['match']['selected']:
-                observation=self.ps('read-coworker-progress.ps1','-WindowHandle',str(self.hwnd),'-CoworkerTabConfirmed')
+                if uia_backend()!='uia2':
+                    observation=self.uia3('coworker','--hwnd',str(self.hwnd),'--confirmed')
+                else:
+                    observation=self.ps('read-coworker-progress.ps1','-WindowHandle',str(self.hwnd),'-CoworkerTabConfirmed')
             if observation.get('state') in ('empty','records','first_record'):break
             if attempt == 0:self.operation_sleep(.3)
         return observation
@@ -371,7 +422,11 @@ class WindowsAdapter:
             evidence.write_text(json.dumps(candidate,ensure_ascii=False,indent=2),encoding='utf-8')
             return dict(card=dict(readable_text=text),raw_text=text,worker_stage='list',
                         card_evidence=dict(uia_json=str(evidence)))
-        result=self.ps('capture-card.ps1','-WindowHandle',str(self.hwnd),'-CandidateName',candidate['candidate_name'],'-CardRuntime',candidate['card_runtime'],'-OutputDirectory',str(folder),'-NoImage')
+        if uia_backend()!='uia2':
+            result=self.uia3('capture-card','--hwnd',str(self.hwnd),'--candidate-name',candidate['candidate_name'],
+                             '--card-runtime',candidate['card_runtime'],'--output-directory',str(folder),'--no-image')
+        else:
+            result=self.ps('capture-card.ps1','-WindowHandle',str(self.hwnd),'-CandidateName',candidate['candidate_name'],'-CardRuntime',candidate['card_runtime'],'-OutputDirectory',str(folder),'-NoImage')
         return dict(card=result['card'],raw_text=result['card'].get('readable_text',result.get('raw_text','')),worker_stage='list',card_evidence=dict(uia_json=str(folder/'card.uia.json')))
 
     def next(self,candidate,mode):

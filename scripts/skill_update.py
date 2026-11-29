@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 import uuid
 from windows_process import hidden_options
 from zipfile import ZipFile, ZIP_DEFLATED
+import vdd_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = 'release-manifest.json'
@@ -135,7 +136,7 @@ def managed_name(name: str) -> bool:
         return False
     if len(path.parts) > 1 and path.parts[0] == 'profiles':
         return False
-    return name in TOP_FILES or (len(path.parts) > 1 and path.parts[0] in MANAGED_DIRS
+    return name == vdd_installer.INSTALLER_PATH or name in TOP_FILES or (len(path.parts) > 1 and path.parts[0] in MANAGED_DIRS
                                 and path.suffix in SUFFIXES and '__pycache__' not in path.parts)
 
 
@@ -143,10 +144,10 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build(root,output,legacy_dir=None,public_root=None,include_user_projects=False,release_channel=None):
+def build(root,output,legacy_dir=None,public_root=None,include_user_projects=False,release_channel=None,vdd_installer_path=None):
     import release_builder
     public_root=public_root or Path(output)/('source-'+uuid.uuid4().hex[:8])
-    return release_builder.build(root,output,public_root,legacy_dir,include_user_projects,release_channel)
+    return release_builder.build(root,output,public_root,legacy_dir,include_user_projects,release_channel,vdd_installer_path)
 
 
 
@@ -294,6 +295,8 @@ def unpack(data: bytes, expected_version: str, repository: str) -> dict[str, byt
         raise ValueError('release_manifest_file_mismatch')
     if any(digest(files[name]) != value for name, value in hashes.items()):
         raise ValueError('release_file_checksum_mismatch')
+    if vdd_installer.INSTALLER_PATH in files:
+        vdd_installer.verify_checksum(files[vdd_installer.INSTALLER_PATH])
     if not {'SKILL.md', SOURCE, 'scripts/skill_update.py'} <= set(files):
         raise ValueError('release_required_files_missing')
     config = json.loads(files[SOURCE].decode('utf-8'))
@@ -374,12 +377,13 @@ def main() -> None:
     p.add_argument('--archive',type=Path);p.add_argument('--signature',type=Path);p.add_argument('--runtime-source',type=Path);p.add_argument('--backup',type=Path)
     p.add_argument('--channel', choices=('beta','stable','main'), help='Update channel: beta or the stable main line.')
     p.add_argument('--release-channel', choices=('stable','beta'), help='Explicit local package channel; does not publish.')
+    p.add_argument('--vdd-installer', type=Path, help='Include the verified Parsec VDD installer in the ZIP only.')
     args = p.parse_args()
     try:
         if args.action == 'build':
             if not args.output:
                 p.error('build requires --output')
-            result = build(args.root,args.output,args.legacy_dir,args.public_root,args.include_user_projects,args.release_channel)
+            result = build(args.root,args.output,args.legacy_dir,args.public_root,args.include_user_projects,args.release_channel,args.vdd_installer)
         elif args.action=='install-local':
             if not args.archive or not args.signature:raise ValueError('archive_and_signature_required')
             data=args.archive.read_bytes();verify_archive(data,args.signature.read_bytes(),ROOT)

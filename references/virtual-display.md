@@ -29,16 +29,22 @@ Codex 窗口处于最大化状态时，移动流程会先还原窗口、移动�
 使用 Parsec VDD 0.41（签名 IddCx 驱动，安装包约 220KB）。驱动只需安装一次，运行时不要求管理员权限。
 
 - 已安装：直接通过 IOCTL 增删显示器，50ms 心跳保活。
-- 未安装：首次点击时下载并校验安装包（固定 SHA256，验签主体必须包含 `Parsec Cloud`），然后请求一次 UAC 管理员授权并静默安装。
-- 离线环境可把 `parsec-vdd-0.41.0.0.exe` 放到 `runtime/vdd/`，Skills 会优先使用该文件。
+- 未安装：首次点击时优先使用 `runtime/vdd/parsec-vdd-0.41.0.0.exe`，缺少该文件才下载。安装前校验固定 SHA-256 和有效的 Authenticode 签名，签名主体须包含 `Parsec Cloud`。通过后由 Windows 请求 UAC 管理员授权并静默安装。
+- 离线环境可以安装含驱动的 Skill ZIP，也可以手动将同一版本的安装器放到上述路径。
 - 安装失败、验签失败、驱动未就绪或无法打开设备时停止本次切换，不点坐标、不使用 CUA。
 
 驱动接口（仅用于排查）：设备接口 `{00b41627-04c4-429e-a26e-0265cf50c8fa}`，`ADD=0x0022E004`、`REMOVE=0x0022A008`、`UPDATE=0x0022A00C`、`VERSION=0x0022E010`。
 
+## 构建离线包
+
+在 Windows 上，给现有的 `skill_update.py build` 或 `release_builder.py build` 命令加上 `--vdd-installer <安装器路径>`。构建时校验固定 SHA-256 和 Authenticode 签名，验证通过后将安装器加入 ZIP 和发布清单，整个 ZIP 沿用现有 Ed25519 签名。净化后的源码目录只含源码和文档。
+
+默认构建生成按需下载版。公开分发含驱动的 ZIP 前需确认该 Parsec 安装器的再分发授权。旧版更新器会拒绝 ZIP 内的驱动路径，需先升级到支持该路径的按需下载版，再通过验签更新或 `install-local` 安装离线包。
+
 ## 故障码
 
 - `virtual_display_driver_missing` / `virtual_display_driver_unavailable`：驱动未安装或设备未就绪。
-- `virtual_display_driver_download_failed` / `virtual_display_driver_signature_invalid`：安装包下载或验签失败。
+- `virtual_display_driver_download_failed` / `virtual_display_driver_checksum_mismatch` / `virtual_display_driver_signature_invalid` / `virtual_display_driver_signature_check_failed`：安装包下载或校验失败。
 - `virtual_display_driver_install_cancelled`：用户取消了管理员授权。
 - `virtual_display_monitor_not_detected`：加屏后 Windows 未亮屏。
 - `virtual_display_primary_changed` / `virtual_display_not_right_of_primary`：拓扑不符合“主屏不变、扩展在右”。

@@ -9,7 +9,6 @@ when a real second screen is active.
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import json
 import os
 import subprocess
@@ -22,16 +21,16 @@ from pathlib import Path
 
 import ledger
 import powershell_host
+import vdd_installer
 from windows_process import hidden_options
 
 VDD_GUID_TEXT = "00b41627-04c4-429e-a26e-0265cf50c8fa"
 IOCTL_ADD, IOCTL_REMOVE, IOCTL_UPDATE, IOCTL_VERSION = 0x0022E004, 0x0022A008, 0x0022A00C, 0x0022E010
-INSTALLER_NAME = "parsec-vdd-0.41.0.0.exe"
+INSTALLER_NAME = vdd_installer.INSTALLER_NAME
 INSTALLER_URLS = (
     "https://github.com/HaliComing/parsec-vdd-cli/releases/download/v1.0/" + INSTALLER_NAME,
     "https://gh-proxy.com/https://github.com/HaliComing/parsec-vdd-cli/releases/download/v1.0/" + INSTALLER_NAME,
 )
-INSTALLER_SHA256 = "317977c5abd58f1c3f7b27ef7f96947efd07e6d35b27e415cea5daa6007629b1"
 FAST_MS = 1000
 PERSISTENT_MS = 10000
 SESSION_IDLE_SECONDS = 300
@@ -436,7 +435,7 @@ def _ensure_driver():
         return status
     target_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Codex" / "recruiting-greetings" / "vdd"
     target = target_dir / INSTALLER_NAME
-    bundled = Path(__file__).resolve().parents[1] / "runtime" / "vdd" / INSTALLER_NAME
+    bundled = Path(__file__).resolve().parents[1] / vdd_installer.INSTALLER_PATH
     downloaded = False
     if bundled.is_file():
         target = bundled
@@ -453,19 +452,16 @@ def _ensure_driver():
                 last_error = exc
         if last_error is not None:
             raise VirtualDisplayError("virtual_display_driver_download_failed") from last_error
-    if hashlib.sha256(target.read_bytes()).hexdigest().lower() != INSTALLER_SHA256:
+    try:
+        vdd_installer.verify_checksum(target.read_bytes())
+    except ValueError as exc:
         if downloaded:
             target.unlink(missing_ok=True)
-        raise VirtualDisplayError("virtual_display_driver_checksum_mismatch")
-    verify = (
-        "$s=Get-AuthenticodeSignature -LiteralPath '" + str(target).replace("'", "''") + "';"
-        "if($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'Parsec Cloud')"
-        "{throw 'virtual_display_driver_signature_invalid'}"
-    )
-    checked = subprocess.run(["powershell.exe", "-NoProfile", "-Command", verify],
-                             capture_output=True, text=True, timeout=30, **hidden_options())
-    if checked.returncode:
-        raise VirtualDisplayError("virtual_display_driver_signature_invalid")
+        raise VirtualDisplayError(str(exc)) from exc
+    try:
+        vdd_installer.verify_signature(target)
+    except ValueError as exc:
+        raise VirtualDisplayError(str(exc)) from exc
     install = (
         "Start-Process -FilePath '" + str(target).replace("'", "''") + "' "
         "-ArgumentList '/S' -Verb RunAs -Wait"

@@ -1,9 +1,10 @@
 """Produce encrypted, signed, privacy-scanned source and release archives."""
-import argparse,copy,hashlib,json,os,re,subprocess,sys,uuid,zlib
+import argparse,copy,hashlib,json,os,re,subprocess,sys,tempfile,uuid,zlib
 from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
 import vault_crypto as crypto
 import project_vault
+import vdd_installer
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
@@ -178,7 +179,18 @@ def sanitize_text(text,payload):
         if word:text=text.replace(word,'ExampleEntity'+str(index))
     return text
 
-def build(root,output,public_root,legacy_dir=None,include_user_projects=False,release_channel=None):
+def read_vdd_installer(path):
+    data = Path(path).read_bytes()
+    vdd_installer.verify_checksum(data)
+    with tempfile.TemporaryDirectory(prefix='boss-vdd-') as folder:
+        snapshot = Path(folder) / vdd_installer.INSTALLER_NAME
+        snapshot.write_bytes(data)
+        vdd_installer.verify_signature(snapshot)
+    return data
+
+
+def build(root,output,public_root,legacy_dir=None,include_user_projects=False,release_channel=None,vdd_installer_path=None):
+    driver = read_vdd_installer(vdd_installer_path) if vdd_installer_path is not None else None
     root=Path(root);output=Path(output);public_root=Path(public_root)
     from skill_update import installed_version,release_base_version
     base_version=release_base_version(installed_version(root))
@@ -244,6 +256,8 @@ def build(root,output,public_root,legacy_dir=None,include_user_projects=False,re
     (public_root/'.gitignore').write_text('profiles/\nruntime/\n__pycache__/\n*.pyc\n*.dpapi\n*.sqlite3*\n*.xlsx\ndist/\n',encoding='utf-8')
     scan(public_root,payload['redactions'])
     files={p.relative_to(public_root).as_posix():p.read_bytes() for p in public_root.rglob('*') if p.is_file() and p.name!='.gitignore'}
+    if driver is not None:
+        files[vdd_installer.INSTALLER_PATH] = driver
     repository=json.loads((root/'update-source.json').read_text(encoding='utf-8'))['repository']
     manifest=dict(schema='boss-skill-release/v1',version=version,repository=repository,files={name:hashlib.sha256(data).hexdigest() for name,data in files.items()})
     output.mkdir(parents=True,exist_ok=True);archive=output/('boss-recruiting-'+version+'.zip')
@@ -273,6 +287,7 @@ def main():
     p.add_argument('--public-root',type=Path);p.add_argument('--legacy-dir',type=Path);p.add_argument('--password-stdin',action='store_true');p.add_argument('--password-prompt',action='store_true')
     p.add_argument('--include-user-projects',action='store_true',help='Include self-created projects in the encrypted snapshot only when explicitly requested.')
     p.add_argument('--release-channel',choices=('stable','beta'),help='Explicit local build channel; defaults to checkout branch.')
+    p.add_argument('--vdd-installer',type=Path,help='Include the verified Parsec VDD installer in the ZIP only.')
     a=p.parse_args()
     if a.command=='init':
         if not a.password_stdin and not a.password_prompt:raise ValueError('use_password_stdin_or_prompt')
@@ -285,6 +300,6 @@ def main():
         result=initialize(a.root,password)
     else:
         if not a.output or not a.public_root:raise ValueError('output_and_public_root_required')
-        result=build(a.root,a.output,a.public_root,a.legacy_dir,a.include_user_projects,a.release_channel)
+        result=build(a.root,a.output,a.public_root,a.legacy_dir,a.include_user_projects,a.release_channel,a.vdd_installer)
     print(json.dumps(result,ensure_ascii=False))
 if __name__=='__main__':main()

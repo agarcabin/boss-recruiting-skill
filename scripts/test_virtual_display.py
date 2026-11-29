@@ -1,9 +1,16 @@
 import contextlib
+import io
+import json
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import display_switch
+import skill_update
+import vdd_installer
 import virtual_display
 
 
@@ -41,6 +48,58 @@ class VirtualDisplayTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+
+    def test_release_accepts_only_pinned_vdd_asset(self):
+        version = "1.5.20-beta"
+        repository = "agarcabin/boss-recruiting-skill"
+        driver = b"synthetic installer"
+
+        def archive(path, data):
+            files = {
+                "SKILL.md": f'  version: "{version}"\n'.encode(),
+                "scripts/skill_update.py": b"",
+                skill_update.SOURCE: json.dumps({
+                    "schema": "boss-skill-update/v1", "repository": repository,
+                }).encode(),
+            }
+            if path:
+                files[path] = data
+            manifest = {
+                "schema": "boss-skill-release/v1", "version": version,
+                "repository": repository,
+                "files": {name: skill_update.digest(content) for name, content in files.items()},
+            }
+            stream = io.BytesIO()
+            with ZipFile(stream, "w") as package:
+                for name, content in files.items():
+                    package.writestr(name, content)
+                package.writestr(skill_update.MANIFEST, json.dumps(manifest))
+            return skill_update.unpack(stream.getvalue(), version, repository)
+
+        path = vdd_installer.INSTALLER_PATH
+        with patch.object(vdd_installer, "INSTALLER_SHA256", skill_update.digest(driver)):
+            self.assertNotIn(path, archive(None, b""))
+            self.assertEqual(archive(path, driver)[path], driver)
+            with self.assertRaisesRegex(ValueError, "virtual_display_driver_checksum_mismatch"):
+                archive(path, b"changed")
+            with self.assertRaisesRegex(ValueError, "release_unsafe_path"):
+                archive("runtime/vdd/other.exe", driver)
+
+    def test_builder_checks_signature_of_bytes_it_packages(self):
+        import release_builder
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "download.exe"
+            driver = b"synthetic installer"
+            source.write_bytes(driver)
+            with patch.object(vdd_installer, "verify_signature") as verify:
+                with self.assertRaisesRegex(ValueError, "virtual_display_driver_checksum_mismatch"):
+                    release_builder.read_vdd_installer(source)
+                verify.assert_not_called()
+                verify.side_effect = lambda path: self.assertEqual(path.read_bytes(), driver)
+                with patch.object(vdd_installer, "INSTALLER_SHA256", skill_update.digest(driver)):
+                    self.assertEqual(release_builder.read_vdd_installer(source), driver)
+                    verify.assert_called_once()
 
     def test_mode_thresholds(self):
         self.assertEqual(virtual_display._mode_for(999), "fast")

@@ -1,3 +1,16 @@
+# 1.5.21-beta — 2026-11-29
+
+- Windows 构建支持用 `--vdd-installer` 将固定版本的 Parsec VDD 安装器加入签名离线 ZIP，并在构建和解包时校验安装器。公开包沿用首次点击副屏时按需下载。
+- 修复从 PowerShell 7 调用 Windows PowerShell 验签时，继承模块搜索路径导致签名组件无法加载的问题。
+
+# 1.5.20-beta — 2026-11-27（UIA3 底座实验版）
+
+- 新增 `scripts/uia3_engine.py`：选卡、打开/读取/关闭简历、下一位、打招呼定位、同事进度、筛选/布局、相关推荐关闭、登录弹窗、卡片采集、侧边栏、消息角标、窗口解析全部改由 UIA3（IUIAutomation COM）驱动。
+- 交互动作统一为先试 `LegacyIAccessiblePattern.DoDefaultAction()`，无默认动作时才用 `InvokePattern.Invoke()`；不再把 oleacc MSAA 作为运行路径。
+- `workflow_windows.py`、`safe_action.py`、`page_layout.py`、`message_badge.py`、`recruiting_mcp.py`、`ui_features.py` 增加后端开关：默认 UIA3，设置 `BOSS_UIA_BACKEND=uia2` 可回退到 1.5.19 旧链路。
+- 实测 UIA3 打开简历、关闭简历时鼠标坐标、前台窗口、焦点元素和输入法状态均不变；简历正文仍未暴露给 UIA，继续走原有截图 OCR。
+- 仍使用 UIA2 的脚本：`resume_capture.ps1`（截图/滚动容器定位）、`boss-page-zoom.ps1`（页面缩放菜单）、`move-click.ps1`（鼠标轨迹安全校验）以及停止按钮/诊断脚本；这些不在日常点击链路中。
+
 # 1.5.19-beta — 2026-11-27（本地测试版）
 
 - 打开/切换/关闭简历改用 UIA3 `LegacyIAccessiblePattern` 的 MSAA 默认动作，避免 Codex 内置浏览器下 oleacc MSAA 根不匹配后回退 UIA Invoke 抢焦点。
