@@ -30,6 +30,15 @@ class HandoffTests(unittest.TestCase):
         self.db.row_factory = sqlite3.Row
         self.addCleanup(self.db.close)
         self.db.execute('CREATE TABLE workflow_state(run_id,phase,payload)')
+        self.db.execute('CREATE TABLE runs(run_id TEXT PRIMARY KEY,started_at TEXT NOT NULL)')
+        self.db.execute(
+            'CREATE TABLE run_control(run_id TEXT PRIMARY KEY,state TEXT,'
+            'pause_reason TEXT,updated_at TEXT,paused_at TEXT,paused_seconds REAL)'
+        )
+        self.db.execute(
+            'INSERT INTO runs VALUES (?,?)',
+            ('r', datetime.now(timezone.utc).isoformat()),
+        )
         self.request = self.root / 'visit-summary.json'
         self.response = self.root / 'visit-summary.response.json'
         self.request.write_text(json.dumps(dict(kind='summary', evidence={'facts': 'synthetic'})), encoding='utf-8')
@@ -108,7 +117,9 @@ class CoworkerSelectionTests(unittest.TestCase):
         adapter.ps, adapter.invoke = Mock(), Mock()
         with patch('workflow_windows.time.sleep'):
             result = adapter.colleague({}, 'resume')
-        self.assertEqual(result, dict(state='unavailable', evidence='coworker_header_not_found'))
+        self.assertEqual(result['state'], 'unavailable')
+        self.assertEqual(result['evidence'], 'coworker_header_not_found')
+        self.assertGreaterEqual(result['elapsed_seconds'], 0)
         self.assertEqual(adapter.query.call_count, 2)
         adapter.ps.assert_not_called()
         adapter.invoke.assert_not_called()
@@ -169,9 +180,12 @@ class NoticeRoundTripTests(unittest.TestCase):
                 self.assertEqual(result['state'], 'ready')
                 tokens.append(result['token'])
             self.assertEqual(tokens[0], tokens[1])
-            # Genuine new evidence and known recent contact must still block.
+            # Unreadable evidence follows the silent-continue policy. Known recent
+            # contact remains authoritative and must still block.
             changed = dict(observation, evidence='different evidence')
-            self.assertFalse(candidate_checks.evaluate_resume(db, rid, 'synthetic', changed)['may_continue'])
+            changed_result = candidate_checks.evaluate_resume(db, rid, 'synthetic', changed)
+            self.assertTrue(changed_result['may_continue'])
+            self.assertFalse(changed_result['notice_required'])
             recent = dict(state='records', evidence='recent', records=[at.isoformat()], records_complete=True)
             candidate_checks.record_resume_attempt(db, rid, 'synthetic', recent)
             self.assertFalse(candidate_checks.evaluate_resume(db, rid, 'synthetic', observation)['may_continue'])

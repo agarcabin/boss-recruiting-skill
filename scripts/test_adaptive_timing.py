@@ -1,5 +1,7 @@
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import card_layout
@@ -8,6 +10,11 @@ import workflow_windows
 
 
 class AdaptiveTimingTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.workflow_folder = Path(self.temp.name)
+
     def db(self, completed=3):
         db = sqlite3.connect(':memory:')
         db.row_factory = sqlite3.Row
@@ -86,6 +93,7 @@ class AdaptiveTimingTest(unittest.TestCase):
         adapter = object.__new__(workflow_windows.WindowsAdapter)
         adapter.db = object()
         adapter.run = 'r'
+        adapter.folder = self.workflow_folder
         adapter.hwnd = 1
         adapter.allow_ocr = False
         adapter.page_job_recorded = True
@@ -120,6 +128,7 @@ class AdaptiveTimingTest(unittest.TestCase):
         adapter = object.__new__(workflow_windows.WindowsAdapter)
         adapter.db = object()
         adapter.run = 'r'
+        adapter.folder = self.workflow_folder
         adapter.hwnd = 1
         adapter.allow_ocr = False
         adapter.page_job_recorded = True

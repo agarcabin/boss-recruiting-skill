@@ -54,6 +54,14 @@ def evaluate_resume(db, run_id, candidate_id, observation):
         mapped = observation
     result = coworker_progress.evaluate_for_rules(mapped, rules, at)
     if rules.get('coworker_notice_policy') == 1:
+        # A previously observed recent contact remains authoritative even when
+        # a later read is unavailable. Only genuinely unknown history may follow
+        # the silent-continue path.
+        attempted = get(db, run_id, candidate_id, 'resume_attempted') or {}
+        for previous in attempted.get('observations', []):
+            actual = coworker_progress.evaluate_for_rules(previous, rules, at)
+            if actual.get('skip'):
+                return actual
         elapsed=(observation or {}).get('elapsed_seconds')
         if ((observation or {}).get('state')=='unavailable' or result.get('state')=='unavailable' or
                 (observation or {}).get('evidence') == 'coworker_timeout_5s' or
@@ -64,11 +72,6 @@ def evaluate_resume(db, run_id, candidate_id, observation):
                                 if isinstance(elapsed,(int,float)) and elapsed>=5 or
                                 (observation or {}).get('evidence')=='coworker_timeout_5s'
                                 else 'coworker_unavailable_skipped_silently'))
-        attempted = get(db, run_id, candidate_id, 'resume_attempted') or {}
-        for previous in attempted.get('observations', []):
-            actual = coworker_progress.evaluate_for_rules(previous, rules, at)
-            if actual.get('skip'):
-                return actual
         if result.get('notice_required'):
             receipt = get(db, run_id, candidate_id, 'coworker_notice') or {}
             confirmed = receipt.get('notice_id') == notice_id(db, run_id, candidate_id, observation)
