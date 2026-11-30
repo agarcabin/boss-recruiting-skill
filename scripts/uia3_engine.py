@@ -82,23 +82,6 @@ ctypes.windll.shcore.SetProcessDpiAwareness(2)
 user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
 
 
-class POINT(ctypes.Structure):
-    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
-
-
-user32.WindowFromPoint.argtypes = (POINT,)
-user32.WindowFromPoint.restype = wintypes.HWND
-user32.PostMessageW.argtypes = (
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-)
-user32.PostMessageW.restype = wintypes.BOOL
-
-WM_MOUSEWHEEL = 0x020A
-
-
 class EngineError(Exception):
     pass
 
@@ -271,44 +254,6 @@ def process_started_ticks(pid):
 
 def foreground_hwnd():
     return int(user32.GetForegroundWindow())
-
-
-def post_background_scroll(element, steps=3):
-    found = scroll_pattern(element)
-    if found is None:
-        fail("scroll_not_supported")
-    try:
-        before = float(found.CurrentVerticalScrollPercent)
-    except Exception:
-        before = 0.0
-    rect = bounds(element)
-    x = int(rect["x"] + max(1.0, rect["width"]) / 2)
-    y = int(rect["y"] + max(1.0, rect["height"]) / 2)
-    target = int(user32.WindowFromPoint(POINT(x, y)) or 0)
-    if not target:
-        fail("background_scroll_target_not_found")
-    foreground_before = foreground_hwnd()
-    wheel_delta = (-120 & 0xFFFF) << 16
-    coordinates = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
-    posted = 0
-    for _ in range(max(1, int(steps))):
-        if user32.PostMessageW(target, WM_MOUSEWHEEL, wheel_delta, coordinates):
-            posted += 1
-        time.sleep(0.12)
-    time.sleep(0.25)
-    try:
-        after = float(found.CurrentVerticalScrollPercent)
-    except Exception:
-        after = before
-    return {
-        "before": before,
-        "after": after,
-        "changed": after > before + 0.1,
-        "target_hwnd": target,
-        "posted": posted,
-        "foreground_before": foreground_before,
-        "foreground_after": foreground_hwnd(),
-    }
 
 
 # ---------------------------------------------------------------- session
@@ -1414,11 +1359,6 @@ def cmd_act(session, target_file, action="Invoke", key=None, text_file=None):
             fail("scroll_not_supported")
         found.Scroll(SCROLL_NO_AMOUNT, SCROLL_LARGE_INCREMENT)
         transport = "uia3_scroll"
-    elif action == "ScrollNoActivate":
-        scroll_receipt = post_background_scroll(element)
-        if not scroll_receipt["changed"]:
-            fail("background_scroll_no_effect")
-        transport = "post_message_wheel"
     elif action == "Reveal":
         found = scroll_item_pattern(element)
         if found is None:
@@ -1432,7 +1372,6 @@ def cmd_act(session, target_file, action="Invoke", key=None, text_file=None):
     return {
         "state": "dispatched",
         "transport": transport,
-        **({"scroll": scroll_receipt} if action == "ScrollNoActivate" else {}),
         "verified_sent": False,
         "foreground_restored": False,
         "clickStartedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started)),

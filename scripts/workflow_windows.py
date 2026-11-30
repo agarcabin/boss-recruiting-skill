@@ -208,7 +208,7 @@ class WindowsAdapter:
                         require_manual_scroll_without_focus()
                         if result.get('scroll_target'):
                             focus_trace.checkpoint("scroll_visible_candidate")
-                            self.invoke(result['scroll_target'],'ScrollNoActivate')
+                            self.invoke(result['scroll_target'],'Scroll')
                             focus_trace.checkpoint("scroll_visible_candidate_done")
                             time.sleep(.5)
                             continue
@@ -230,7 +230,7 @@ class WindowsAdapter:
             if result.get('scroll_target'):
                 require_manual_scroll_without_focus()
                 focus_trace.checkpoint("scroll_list_start")
-                self.invoke(result['scroll_target'],'ScrollNoActivate')
+                self.invoke(result['scroll_target'],'Scroll')
                 focus_trace.checkpoint("scroll_list_done")
                 time.sleep(.5)
             elif attempt<2:
