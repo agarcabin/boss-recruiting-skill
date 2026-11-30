@@ -131,6 +131,24 @@ def _binding():
         return {}
 
 
+@contextmanager
+def select_step(step, **details):
+    with _active_lock:
+        enabled = _active.get("stage") == "select"
+    if not enabled:
+        yield
+        return
+    checkpoint("select_step_start", step=step, **details, foreground=_snapshot())
+    outcome = "ok"
+    try:
+        yield
+    except Exception as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        checkpoint("select_step_end", step=step, outcome=outcome, **details, foreground=_snapshot())
+
+
 def checkpoint(label, **details):
     with _active_lock:
         stream = _active["stream"]
@@ -163,6 +181,7 @@ def record(folder, stage, run_id):
 
     stream = path.open("w", encoding="utf-8")
     with _active_lock:
+        _active["stage"] = stage
         _active["stream"] = stream
         _active["write_lock"] = threading.Lock()
 
@@ -183,6 +202,9 @@ def record(folder, stage, run_id):
                 sample["thread_id"],
                 sample["title"],
                 sample["class"],
+                sample["focus_hwnd"],
+                sample["active_hwnd"],
+                sample["caret_hwnd"],
             )
             now = time.monotonic()
             if comparable != previous or now - last_sample >= 0.5:
@@ -204,6 +226,7 @@ def record(folder, stage, run_id):
         stop.set()
         thread.join(timeout=2.0)
         with _active_lock:
+            _active["stage"] = None
             _active["stream"] = None
             _active["write_lock"] = None
         stream.close()

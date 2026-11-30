@@ -2,7 +2,7 @@
 name: boss-recruiting
 description: "当用户要求管理 BOSS 岗位配置、开始/继续/暂停/结束受控招呼、筛选候选人、检查同事记录、生成招聘日报或更新项目时使用。仅适用于本机 Windows/Codex 招聘流程；不用于普通简历分析、通用招聘建议或未授权外部操作。"
 metadata:
-  version: "1.5.23-beta"
+  version: "1.5.24-beta"
   updated_at: "2026-11-30"
 ---
 

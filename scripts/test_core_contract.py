@@ -82,7 +82,7 @@ class McpResponseValidationTests(unittest.TestCase):
             "kind": "overall_review",
             "evidence": {
                 "request_id": "request-1",
-                "full_resume": "44岁\n装配工程师\n求职意愿强",
+                "full_resume": "44岁\nExampleEntity58程师\n求职意愿强",
             },
         }
 
@@ -93,7 +93,7 @@ class McpResponseValidationTests(unittest.TestCase):
             "reason": "年龄超过岗位上限",
             "pros": "具备装配经历",
             "cons": "年龄超限",
-            "quotes": ["44岁", "装配工程师"],
+            "quotes": ["44岁", "ExampleEntity58程师"],
         }
         value.update(changes)
         return value

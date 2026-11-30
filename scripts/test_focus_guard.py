@@ -111,31 +111,14 @@ class FocusGuardTests(unittest.TestCase):
                 ):
                     self.fail("guarded action must not run while the user is typing")
 
-    def test_uia_helper_restores_previous_application_after_query(self):
+    def test_background_uia_query_does_not_restore_foreground(self):
         adapter = object.__new__(workflow_windows.WindowsAdapter)
         adapter.hwnd = 200
-        with patch.object(focus_guard, "foreground_window", side_effect=[200, 100]), \
-                patch.object(focus_guard, "restore_foreground", return_value=True) as restore:
-            restored = adapter.restore_background_foreground(100, "workflow-uia.ps1")
-        self.assertTrue(restored)
-        restore.assert_called_once_with(100)
-
-    def test_uia_helper_success_keeps_previous_application(self):
-        adapter = object.__new__(workflow_windows.WindowsAdapter)
-        adapter.hwnd = 200
-        with patch.object(focus_guard, "foreground_window", return_value=100), \
+        result = type("Result", (), {"returncode": 0, "stdout": '{"state":"ready"}'})()
+        with patch.object(workflow_windows.subprocess, "run", return_value=result), \
                 patch.object(focus_guard, "restore_foreground") as restore:
-            restored = adapter.restore_background_foreground(100, "workflow-uia.ps1")
-        self.assertFalse(restored)
-        restore.assert_not_called()
-
-    def test_uia_helper_restore_failure_pauses(self):
-        adapter = object.__new__(workflow_windows.WindowsAdapter)
-        adapter.hwnd = 200
-        with patch.object(focus_guard, "foreground_window", side_effect=[200, 200]), \
-                patch.object(focus_guard, "restore_foreground", return_value=False):
-            with self.assertRaises(capture_control.CaptureInterrupted):
-                adapter.restore_background_foreground(100, "workflow-uia.ps1")
+            self.assertEqual(adapter.uia3("ensure-recommendation"), {"state": "ready"})
+            restore.assert_not_called()
 
 
 if __name__ == "__main__":

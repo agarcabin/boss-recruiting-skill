@@ -1,7 +1,7 @@
 """Windows UIA adapter for the continuous scheduler; no CUA/DOM or model API."""
 from pathlib import Path
 import hashlib,json,os,subprocess,time,uuid
-import ledger,powershell_host,safe_action,ui_features,capture_resume,capture_control,card_observation,fast_assessment,recruiting_rules,focus_trace,focus_guard
+import ledger,powershell_host,safe_action,ui_features,capture_resume,card_observation,fast_assessment,recruiting_rules,focus_trace
 from windows_process import hidden_options
 from workflow_paths import workflow_dir
 
@@ -29,23 +29,6 @@ class WindowsAdapter:
         self.allow_ocr=allow_ocr;self.observations={};self.detail_open=False
         self.folder=workflow_dir(run)
 
-    def invoke_preserving_foreground(self, target, action="Invoke"):
-        if uia_backend() == "uia2":
-            return self.invoke(target, action)
-        previous = focus_guard.foreground_window()
-        if previous == self.hwnd:
-            return self.invoke(target, action)
-        try:
-            return self.invoke(target, action)
-        finally:
-            if previous and not focus_guard.restore_foreground(previous):
-                focus_trace.checkpoint("foreground_restore_failed", previous=previous)
-                raise capture_control.CaptureInterrupted(
-                    "后台操作结束后无法恢复原前台窗口，已暂停；请返回原应用后回复继续。",
-                    normal=True,
-                )
-            focus_trace.checkpoint("foreground_restored", previous=previous)
-
     def operation_timeout(self,default):
         deadline=getattr(self,'operation_deadline',None)
         if deadline is None:return default
@@ -58,66 +41,31 @@ class WindowsAdapter:
             raise subprocess.TimeoutExpired('coworker_check',10)
         time.sleep(seconds)
 
-    def restore_background_foreground(self, previous, source):
-        """Undo focus changes caused by read-only UIA helper processes."""
-        previous = int(previous or 0)
-        if not previous or previous == int(self.hwnd or 0):
-            return False
-        current = focus_guard.foreground_window()
-        if current == previous:
-            return False
-        focus_trace.checkpoint(
-            "uia_foreground_restore_start",
-            source=source,
-            previous=previous,
-            current=current,
-        )
-        if not focus_guard.restore_foreground(previous):
-            focus_trace.checkpoint(
-                "uia_foreground_restore_failed",
-                source=source,
-                previous=previous,
-                current=focus_guard.foreground_window(),
-            )
-            raise capture_control.CaptureInterrupted(
-                "后台 UIA 查询结束后无法恢复原前台窗口，已暂停；请返回原应用后回复继续。",
-                normal=True,
-            )
-        focus_trace.checkpoint(
-            "uia_foreground_restored",
-            source=source,
-            previous=previous,
-        )
-        return True
-
     def ps(self,name,*args):
         command=powershell_host.command(Path(__file__).with_name(name),*args)
-        previous=focus_guard.foreground_window()
-        try:
+        done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
+        if done.returncode and name=='workflow-uia.ps1' and 'boss_document_unavailable' in done.stderr:
+            self.operation_sleep(.2)
             done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
-            if done.returncode and name=='workflow-uia.ps1' and 'boss_document_unavailable' in done.stderr:
-                self.operation_sleep(.2)
-                done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
-            if done.returncode:raise RuntimeError(done.stderr[-1800:])
-            return json.loads(done.stdout)
-        finally:
-            self.restore_background_foreground(previous,name)
+        if done.returncode:raise RuntimeError(done.stderr[-1800:])
+        return json.loads(done.stdout)
 
     def uia3(self,*args,timeout=20):
         command=[str(uia3_runtime()),str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
-        previous=focus_guard.foreground_window()
-        try:
-            done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
-                                timeout=self.operation_timeout(timeout),**hidden_options())
-            if done.returncode:raise RuntimeError(done.stderr[-1800:])
-            return json.loads(done.stdout)
-        finally:
-            self.restore_background_foreground(previous,'uia3_engine.py')
+        done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
+                            timeout=self.operation_timeout(timeout),**hidden_options())
+        if done.returncode:raise RuntimeError(done.stderr[-1800:])
+        return json.loads(done.stdout)
 
     def query(self,action,candidate=None,processed=None):
+        with focus_trace.select_step("query", action=action):
+            return self._query(action,candidate,processed)
+
+    def _query(self,action,candidate=None,processed=None):
         if not getattr(self, 'recommendation_ready', False):
             if uia_backend()!='uia2':
-                ready = self.uia3('ensure-recommendation')
+                with focus_trace.select_step('ensure_recommendation'):
+                    ready = self.uia3('ensure-recommendation')
             else:
                 ready = self.ps('ensure-recommendation.ps1')
             if ready.get('state') != 'ready':raise RuntimeError('recommendation_page_not_ready')
@@ -145,6 +93,10 @@ class WindowsAdapter:
         return self.ps('workflow-uia.ps1',*args)
 
     def invoke(self,target,action='Invoke',key=None):
+        with focus_trace.select_step("invoke", action=action, target_class=target.get("class_name")):
+            return self._invoke(target,action,key)
+
+    def _invoke(self,target,action='Invoke',key=None):
         path=self.folder/('target-'+uuid.uuid4().hex+'.json');path.write_text(json.dumps(target,ensure_ascii=False),encoding='utf-8')
         try:
             if uia_backend()!='uia2':
@@ -206,7 +158,9 @@ class WindowsAdapter:
         for attempt in range(2):
             popup=self.query('RelatedClose')
             if popup.get('state')!='found':return
-            self.invoke(popup['match']['target']);time.sleep(.2)
+            with focus_trace.select_step('close_related_popup'):
+                self.invoke(popup['match']['target'])
+            time.sleep(.2)
         if self.query('RelatedClose').get('state')=='found':
             raise ValueError('related_recommendations_popup_not_closed')
 
@@ -254,12 +208,12 @@ class WindowsAdapter:
                     if candidate and not candidate.get('fully_visible',True):
                         if result.get('scroll_target'):
                             focus_trace.checkpoint("scroll_visible_candidate")
-                            self.invoke_preserving_foreground(result['scroll_target'],'Scroll')
+                            self.invoke(result['scroll_target'],'Scroll')
                             focus_trace.checkpoint("scroll_visible_candidate_done")
                             time.sleep(.5)
                             continue
                         focus_trace.checkpoint("reveal_fallback")
-                        self.invoke_preserving_foreground(candidate['card_target'],'Reveal')
+                        self.invoke(candidate['card_target'],'Reveal')
                         focus_trace.checkpoint("reveal_fallback_done")
                         time.sleep(.5)
                         continue
@@ -275,7 +229,7 @@ class WindowsAdapter:
                         return candidate
             if result.get('scroll_target'):
                 focus_trace.checkpoint("scroll_list_start")
-                self.invoke_preserving_foreground(result['scroll_target'],'Scroll')
+                self.invoke(result['scroll_target'],'Scroll')
                 focus_trace.checkpoint("scroll_list_done")
                 time.sleep(.5)
             elif attempt<2:

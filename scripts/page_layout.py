@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import os
 import powershell_host
+import focus_trace
 from windows_process import hidden_options,decode_output
 
 
@@ -73,11 +74,13 @@ def read_layout(adapter):
 
 def _prepare(adapter):
     binding = json.loads(Path(os.environ["BOSS_BROWSER_BINDING"]).read_text(encoding="utf-8-sig"))
-    receipt = ensure_sidebar_hidden(binding.get("chat_title"))
+    with focus_trace.select_step("ensure_sidebar_hidden"):
+        receipt = ensure_sidebar_hidden(binding.get("chat_title"))
     adapter.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", ("sidebar_check/"+adapter.run, json.dumps(receipt)))
     layout=read_layout(adapter)
     if layout.get('fits'):return
-    state=query()
+    with focus_trace.select_step("zoom_read"):
+        state=query()
     if state.get('state')!='read':
         raise ValueError('无法确认当前BOSS页面的独立缩放控件，请手动调整页面或扩大窗口，确保控件完整显示后继续。')
     original=state['percent'];key='boss_zoom/'+adapter.run
@@ -90,7 +93,8 @@ def _prepare(adapter):
         # between a successful zoom and recording its response.
         record.update(last=target,restored=False)
         adapter.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(key,json.dumps(record)))
-        changed=query('Set',target,record['binding_id'])
+        with focus_trace.select_step('zoom_set', percent=target):
+            changed=query('Set',target,record['binding_id'])
         if isinstance(changed.get('percent'),(float,int)):
             record['last']=changed['percent']
             adapter.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(key,json.dumps(record)))
