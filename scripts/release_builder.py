@@ -1,9 +1,10 @@
 """Produce encrypted, signed, privacy-scanned source and release archives."""
-import argparse,copy,hashlib,json,os,re,subprocess,sys,uuid,zlib
+import argparse,copy,hashlib,json,os,re,subprocess,sys,tempfile,uuid,zlib
 from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
 import vault_crypto as crypto
 import project_vault
+import vdd_installer
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
@@ -158,7 +159,7 @@ BOSS仅使用包内定向Win32 UIA，遵循references/ui-automation.md、click-m
 
 ## 数据与报表
 
-每个岗位每个上海自然日只有一份Excel；同日多run合并，跨天分表，结束更新原表，不创建最终副本。路径归属持久登记，改output-root不另造表。占用保留账本及待补写状态；摘要仅显示命中词，原始证据保留隐藏页。中间文件在LOCALAPPDATA/Codex/recruiting-greetings/workflow，候选数据、账本与凭据仅本地。
+每个岗位每个上海自然日只有一份Excel；同日多run合并，跨天分表，结束更新原表，不创建最终副本。路径归属持久登记，改output-root不另造表。占用保留账本及待补写状态；摘要显示可核查原因，原始证据保留隐藏页。中间文件在LOCALAPPDATA/Codex/recruiting-greetings/workflow，候选数据、账本与凭据仅本地。
 
 活动运行或未完成安装恢复存在时不得安装新版本；岗位更新、退休及run创建共用数据库准入边界，旧快照不改写。常规版本只增加a.b.c中的c。实际运行按references/control-policy.md及continuous-workflow.md；更新发布按references/github-updates.md。
 '''
@@ -178,7 +179,18 @@ def sanitize_text(text,payload):
         if word:text=text.replace(word,'ExampleEntity'+str(index))
     return text
 
-def build(root,output,public_root,legacy_dir=None,include_user_projects=False,release_channel=None):
+def read_vdd_installer(path):
+    data = Path(path).read_bytes()
+    vdd_installer.verify_checksum(data)
+    with tempfile.TemporaryDirectory(prefix='boss-vdd-') as folder:
+        snapshot = Path(folder) / vdd_installer.INSTALLER_NAME
+        snapshot.write_bytes(data)
+        vdd_installer.verify_signature(snapshot)
+    return data
+
+
+def build(root,output,public_root,legacy_dir=None,include_user_projects=False,release_channel=None,vdd_installer_path=None):
+    driver = read_vdd_installer(vdd_installer_path) if vdd_installer_path is not None else None
     root=Path(root);output=Path(output);public_root=Path(public_root)
     from skill_update import installed_version,release_base_version
     base_version=release_base_version(installed_version(root))
@@ -207,7 +219,7 @@ def build(root,output,public_root,legacy_dir=None,include_user_projects=False,re
     for name in ('scripts','references','agents','docs'):
         for path in (root/name).rglob('*'):
             if not path.is_file() or path.suffix not in ('.py','.ps1','.md','.json','.yaml','.yml','.txt') or '__pycache__' in path.parts:continue
-            if path.name.startswith('test_') and path.name not in ('test_core_contract.py','test_release149.py','test_release1410.py','test_hr_job.py','test_local_startup.py','test_misjudgment_review.py','test_layout_startup.py','test_notice_wait.py','test_report_layout.py','test_stop_feedback.py','test_adaptive_timing.py','test_policy151.py'):continue
+            if path.name.startswith('test_') and path.name not in ('test_core_contract.py','test_release149.py','test_release1410.py','test_hr_job.py','test_local_startup.py','test_misjudgment_review.py','test_layout_startup.py','test_notice_wait.py','test_report_layout.py','test_stop_feedback.py','test_adaptive_timing.py','test_policy151.py','test_reason_column.py','test_fast_path_review_switches.py','test_display_switch.py','test_display_native.ps1','test_overlay_native.py','test_startup_focus.py','test_background_launch.py','test_boss_login_notice.py','test_virtual_display.py','test_uia3_legacy.py'):continue
             if path.name in ('resume-extraction-test-results.md','resume-extraction-test-plan.md','uia-resume-diagnostic-report.md'):continue
             if name=='references' and path.name in ('recruiting-rules.json','project-vault.json','publisher-key.json'):continue
             relative=path.relative_to(root).as_posix()
@@ -244,6 +256,8 @@ def build(root,output,public_root,legacy_dir=None,include_user_projects=False,re
     (public_root/'.gitignore').write_text('profiles/\nruntime/\n__pycache__/\n*.pyc\n*.dpapi\n*.sqlite3*\n*.xlsx\ndist/\n',encoding='utf-8')
     scan(public_root,payload['redactions'])
     files={p.relative_to(public_root).as_posix():p.read_bytes() for p in public_root.rglob('*') if p.is_file() and p.name!='.gitignore'}
+    if driver is not None:
+        files[vdd_installer.INSTALLER_PATH] = driver
     repository=json.loads((root/'update-source.json').read_text(encoding='utf-8'))['repository']
     manifest=dict(schema='boss-skill-release/v1',version=version,repository=repository,files={name:hashlib.sha256(data).hexdigest() for name,data in files.items()})
     output.mkdir(parents=True,exist_ok=True);archive=output/('boss-recruiting-'+version+'.zip')
@@ -253,7 +267,11 @@ def build(root,output,public_root,legacy_dir=None,include_user_projects=False,re
     archive.with_suffix('.zip.sha256').write_text(hashlib.sha256(archive.read_bytes()).hexdigest()+'  '+archive.name+'\n',encoding='ascii')
     signature=Ed25519PrivateKey.from_private_bytes(crypto.raw(record['signing_key'])).sign(archive.read_bytes())
     archive.with_suffix('.zip.sig').write_bytes(crypto.canonical(dict(algorithm='Ed25519',signature=crypto.b64(signature))))
-    return dict(state='built',version=version,archive=str(archive),public_source=str(public_root),files=len(files),legacy_envelopes=len(value['legacy']))
+    return dict(state='built',version=version,archive=str(archive),
+                checksum=str(archive.with_suffix('.zip.sha256')),
+                signature=str(archive.with_suffix('.zip.sig')),
+                public_source=str(public_root),files=len(files),
+                legacy_envelopes=len(value['legacy']))
 
 def scan(root,forbidden):
     findings=[]
@@ -273,6 +291,7 @@ def main():
     p.add_argument('--public-root',type=Path);p.add_argument('--legacy-dir',type=Path);p.add_argument('--password-stdin',action='store_true');p.add_argument('--password-prompt',action='store_true')
     p.add_argument('--include-user-projects',action='store_true',help='Include self-created projects in the encrypted snapshot only when explicitly requested.')
     p.add_argument('--release-channel',choices=('stable','beta'),help='Explicit local build channel; defaults to checkout branch.')
+    p.add_argument('--vdd-installer',type=Path,help='Include the verified Parsec VDD installer in the ZIP only.')
     a=p.parse_args()
     if a.command=='init':
         if not a.password_stdin and not a.password_prompt:raise ValueError('use_password_stdin_or_prompt')
@@ -285,6 +304,6 @@ def main():
         result=initialize(a.root,password)
     else:
         if not a.output or not a.public_root:raise ValueError('output_and_public_root_required')
-        result=build(a.root,a.output,a.public_root,a.legacy_dir,a.include_user_projects,a.release_channel)
+        result=build(a.root,a.output,a.public_root,a.legacy_dir,a.include_user_projects,a.release_channel,a.vdd_installer)
     print(json.dumps(result,ensure_ascii=False))
 if __name__=='__main__':main()

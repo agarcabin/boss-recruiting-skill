@@ -11,6 +11,17 @@ import recruiting_rules
 from windows_process import hidden_options
 
 
+def uia_backend():
+    import os
+    return os.environ.get('BOSS_UIA_BACKEND','uia3').strip().lower()
+
+
+def uia3_command(*args):
+    root=Path(__file__).resolve().parent.parent
+    return [str(root/'runtime'/'win-x64'/'python'/'python.exe'),
+            str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
+
+
 def validate_greeting_action(run, action, target):
     if recruiting_rules.run_greeting_mode(run) == 'single':
         if action == 'send-text' or target.get('name') in ('继续沟通', '继续打招呼'):
@@ -109,12 +120,20 @@ def main():
                 command += ['-' + key, str(value)]
         else:
             action = {'send-text': 'SendText', 'key': 'Key', 'scroll-list': 'Scroll'}.get(args.action, 'Invoke')
-            command = [str(Path(__file__).with_name('guarded-uia-action.ps1')), '-Target', str(args.target), '-Action', action]
-            if args.key:
-                command += ['-Key', args.key]
-            if args.text_file:
-                command += ['-TextFile', str(args.text_file)]
-        command = powershell_host.command(command[0], *command[1:])
+            if uia_backend()!='uia2':
+                command = uia3_command('act', '--target', args.target, '--action', action)
+                if args.key:
+                    command += ['--key', args.key]
+                if args.text_file:
+                    command += ['--text-file', args.text_file]
+            else:
+                command = [str(Path(__file__).with_name('guarded-uia-action.ps1')), '-Target', str(args.target), '-Action', action]
+                if args.key:
+                    command += ['-Key', args.key]
+                if args.text_file:
+                    command += ['-TextFile', str(args.text_file)]
+        if command[0].lower().endswith('.ps1'):
+            command = powershell_host.command(command[0], *command[1:])
         result = dispatch(db, args.run, args.generation, command, token)
         print(json.dumps(result, ensure_ascii=False))
 

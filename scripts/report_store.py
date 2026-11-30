@@ -110,8 +110,9 @@ def destination(db,root,stamp,profile):
     try:
         row=db.execute('SELECT path FROM report_destinations WHERE day=? AND job=?',(date,job)).fetchone()
         if row:return registered_destination(db,row,root,date,job)
-        for suffix in (job[:10],job[:20],job,job+'-'+own):
-            path=folder/(prefix+suffix+'.xlsx');key=normalized(path)
+        for suffix in ('',job[:10],job[:20],job,job+'-'+own):
+            base=prefix[:-1] if not suffix else prefix+suffix
+            path=folder/(base+'.xlsx');key=normalized(path)
             if db.execute('SELECT 1 FROM report_destinations WHERE path_key=?',(key,)).fetchone():continue
             if not owned(path,(own,date,job),unknown_allowed=True):continue
             db.execute('INSERT INTO report_destinations(day,job,path,path_key) VALUES (?,?,?,?)',(date,job,str(path),key))

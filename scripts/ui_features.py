@@ -1,7 +1,8 @@
-"""Idempotent favorite/login/sidebar actions via directed Win32 UIA."""
+"""Idempotent favorite/login/sidebar actions via directed UIA3."""
 import argparse
 import contextlib
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,10 +12,26 @@ import safe_action
 from windows_process import hidden_options
 
 
+def uia_backend():
+    return os.environ.get('BOSS_UIA_BACKEND','uia3').strip().lower()
+
+
+def uia3_command(*args):
+    root=Path(__file__).resolve().parent.parent
+    return [str(root/'runtime'/'win-x64'/'python'/'python.exe'),
+            str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
+
+
 def observe(action,hwnd=None):
-    command=powershell_host.command(Path(__file__).with_name('boss-ui-features.ps1'),'-Action',action)
-    if hwnd: command+=['-WindowHandle',str(hwnd)]
-    done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',timeout=12,**hidden_options())
+    if uia_backend()!='uia2':
+        command=uia3_command('features','--action',action)
+        if hwnd: command+=['--hwnd',str(hwnd)]
+        encoding='utf-8'
+    else:
+        command=powershell_host.command(Path(__file__).with_name('boss-ui-features.ps1'),'-Action',action)
+        if hwnd: command+=['-WindowHandle',str(hwnd)]
+        encoding='utf-8-sig'
+    done=subprocess.run(command,capture_output=True,text=True,encoding=encoding,timeout=12,**hidden_options())
     if done.returncode: raise ValueError(done.stderr[-1500:])
     return json.loads(done.stdout)
 
@@ -22,7 +39,10 @@ def observe(action,hwnd=None):
 def invoke(db,run_id,target):
     with tempfile.TemporaryDirectory(prefix='boss-feature-') as directory:
         path=Path(directory)/'target.json';path.write_text(json.dumps(target,ensure_ascii=False),encoding='utf-8')
-        command=powershell_host.command(Path(__file__).with_name('guarded-uia-action.ps1'),'-Target',path,'-Action','Invoke')
+        if uia_backend()!='uia2':
+            command=uia3_command('act','--target',path,'--action','Invoke')
+        else:
+            command=powershell_host.command(Path(__file__).with_name('guarded-uia-action.ps1'),'-Target',path,'-Action','Invoke')
         return safe_action.dispatch(db,run_id,None,command)
 
 

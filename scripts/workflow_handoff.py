@@ -21,6 +21,11 @@ def snapshot(db, run_id):
                   error=data.get('error'),notice_wait=data.get('notice_wait'))
     if control != 'running':
         return result
+    elapsed = ledger.active_elapsed_seconds(db, run_id)
+    phase_started = float(data.get('phase_started_elapsed') or 0)
+    phase_seconds = max(0, elapsed - phase_started)
+    if phase_seconds >= 60:
+        return dict(result, state='needs_stage_timeout', phase_seconds=phase_seconds)
     kind = data.get('handoff_kind')
     request, response = data.get('request_file'), data.get('response_file')
     if kind and request and response:

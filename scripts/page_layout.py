@@ -7,6 +7,15 @@ import powershell_host
 from windows_process import hidden_options,decode_output
 
 
+def _uia3(*args,timeout=30):
+    root=Path(__file__).resolve().parent.parent
+    command=[str(root/'runtime'/'win-x64'/'python'/'python.exe'),str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
+    result=subprocess.run(command,capture_output=True,timeout=timeout,**hidden_options())
+    if result.returncode:
+        raise LayoutBlocked(decode_output(result.stderr)[-600:])
+    return json.loads(decode_output(result.stdout))
+
+
 def query(action='Read', percent=100, expected=None):
     args=['-Action',action,'-Percent',str(percent)]
     if expected:args+=['-ExpectedBinding',expected]
@@ -36,6 +45,11 @@ ZOOM_LEVELS = (90, 80, 70, 60, 50)
 def ensure_sidebar_hidden(chat_title):
     if not chat_title:
         raise LayoutBlocked("缺少当前聊天标题，无法核验侧边栏")
+    if os.environ.get('BOSS_UIA_BACKEND','uia3').strip().lower()!='uia2':
+        receipt=_uia3('collapse-sidebar','--chat-title',chat_title)
+        if receipt.get("state") != "collapsed" or receipt.get("chat_title") != chat_title:
+            raise LayoutBlocked("侧边栏隐藏状态未确认")
+        return receipt
     result = subprocess.run(powershell_host.command(Path(__file__).with_name("collapse-chat-sidebar.ps1"), "-ChatTitle", chat_title), capture_output=True, timeout=30, **hidden_options())
     if result.returncode:
         raise LayoutBlocked("隐藏侧边栏失败：" + decode_output(result.stderr)[-600:])

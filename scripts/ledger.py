@@ -437,7 +437,8 @@ def status(db: sqlite3.Connection, args: argparse.Namespace) -> None:
                    "candidates_started": progress["started"], "candidates_completed": progress["finished"], "view_remaining": max(0, row["max_views"]-progress["started"]),
                    "electronic_resume_opened_candidates": progress["electronic_opened"], "greetings_sent": counts.get("sent", 0)}
     import greeting_rate
-    output(state="status", rolling_sent=rolling_count(db, at), rolling_remaining=None, unresolved=unresolved(db), next_allowed_at=None, counts=counts, rate_limit=greeting_rate.status(db,at), **details)
+    output(state="status", rolling_sent=rolling_count(db, at), rolling_remaining=None, unresolved=unresolved(db),
+           next_allowed_at=None, counts=counts, rate_limit=greeting_rate.status(db,at), reason=None, **details)
 
 
 def recent_runs(db: sqlite3.Connection, args: argparse.Namespace) -> None:

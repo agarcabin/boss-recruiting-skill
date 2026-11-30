@@ -2,15 +2,46 @@
 
 控制口径见 [control-policy.md](control-policy.md)，操作入口见 [click-modes.md](click-modes.md)。
 
-BOSS仍使用定向Win32 UIA和本地Win32截图。禁止CUA（包括只读绑定/截图）、DOM、整页AX、网页脚本及CDP。曾观察CUA绑定触发刷新，该工具限制本轮未删除。
+BOSS仍使用定向UIA和本地Win32截图。禁止CUA（包括只读绑定/截图）、DOM、整页AX、网页脚本及CDP。曾观察CUA绑定触发刷新，该工具限制本轮未删除。
 
 默认Invoke；鼠标轨迹仅用户开启时使用。不强制抢焦点；键盘要求焦点已经在BOSS文档。举报/不合适/删除控件仍禁用。普通窗口遮挡允许后台Invoke，截图不得把遮挡图像冒充简历。
+
+浏览器 `Invoke` 的焦点行为由 Chromium 的 UIA provider 决定，不能假定后台调用不会切换焦点。所有后台 `Invoke/Scroll/Reveal` 先经过输入保护：BOSS 不在前台时，最近 3 秒有输入或可见输入法组合窗则等待；持续输入超过 20 秒则暂停。浏览器页面控件没有独立 HWND 时，不得用 `SendMessage`/`PostMessage` 冒充页面点击。
+
+## UIA3 底座（1.5.20-beta）
+
+Codex 内置浏览器里，BOSS 网页没有独立渲染 HWND；直接 `AccessibleObjectFromWindow` 得到的 MSAA 根是 Codex 外壳，按 UIA 矩形匹配 MSAA 节点会失败（`msaa_navigation_target_not_unique:0`），随后回退 `InvokePattern`，可能让 Chromium 抢焦点或改变输入法状态。
+
+1.5.20 起所有日常交互统一走 `scripts/uia3_engine.py`（IUIAutomation COM，即 UIA3）：
+
+1. 引擎用 UIA3 定位控件并取得 RuntimeId；
+2. 动作统一先取 `LegacyIAccessiblePattern`（pattern id `10018`）；有 `CurrentDefaultAction` 时只调用一次 `DoDefaultAction()`，回执 `transport:"uia3_legacy"`；
+3. 没有默认动作时才用 `InvokePattern`（`10000`）的 `Invoke()`，回执 `transport:"uia3_invoke"`；
+4. 运行路径不再调用 oleacc/MSAA，也不再 dot-source `msaa-navigation.ps1`。
+
+覆盖动作：选卡、打开简历、读取/关闭简历、下一位、打招呼定位、同事进度、筛选/布局、相关推荐关闭、登录弹窗、卡片采集、侧边栏、消息角标、窗口解析、绑定与推荐页导航。
+
+依赖已内置在 `scripts/_vendor/comtypes`。实测打开简历、关闭简历时鼠标坐标、前台窗口、焦点元素和输入法状态均不变化。简历正文仍未暴露给 UIA，继续走原有截图 OCR。
+
+回退开关：`BOSS_UIA_BACKEND=uia2` 可切回 1.5.19 的 PowerShell UIA2/MSAA 链路；默认值为 `uia3`。
 
 目标RuntimeId用于寻址，不再核对候选人姓名、候选人祖先、活跃账本键、名称/类名、generation、deadline或一次性凭据。窗口/控件不存在时工具返回实际错误，重新定位，不盲点。
 
 卡片has-viewed可读时用于选择未查看起点；状态节点缺失或冲突时记未知，继续读取当前卡片，不要求人工确认。
 
 页面加载/Document异常允许等待、重查一次；需要时在焦点正确的BOSS文档使用Refresh，或明确非CUA入口重开一次。恢复后旧RuntimeId作废，重新定位、重读同事进度及内容。不因一次查询返回0强制停机，也不无限刷新。验证码、风控、登录失效或平台限制按保留规则处理。
+
+## 登录提示弹窗（“账号已经登录过了”）
+
+Chromium 把这个页签级弹窗渲染为宿主窗口下的独立 `RootView` 窗口，不属于 BOSS `Document` 子树。因此只对 BOSS 文档做 `FindAll` 找不到它，必须从宿主窗口句柄 `AutomationElement.FromHandle(hwnd)` 向下枚举 `ControlType=Window`，再按以下条件确认：
+
+- 窗口名称包含 `zhipin.com`。
+- 子树中存在 `ControlType=Text` 且文案包含“登录过”或“请勿重复登录”的正文。
+- 子树中存在唯一可见的 `ControlType=Button`，名称为“确定”“确认”或“OK”。
+
+确认后只派发一次：优先 `LegacyIAccessiblePattern`(10018) 的 `DoDefaultAction()`，没有默认动作时使用 `InvokePattern`(10000) 的 `Invoke()`。随后最多轮询 2 秒确认弹窗消失；未消失抛出 `boss_login_notice_dismiss_unconfirmed` 并停止本次操作。正文不匹配、按钮不唯一、按钮不可见或动作模式缺失都失败关闭，不猜测点击目标，也不使用坐标、CUA、DOM、CDP 或网页脚本。
+
+调用点（1.5.20 起）：`uia3_engine.py` 在每次建立会话、绑定、读页、页面动作前执行同一套判定；UIA2 链路的 `boss-login-notice.ps1` 仅在 `BOSS_UIA_BACKEND=uia2` 时使用。单测为 `scripts/test_uia3_engine.py`、`scripts/test-boss-login-notice.ps1` 与 `scripts/test_boss_login_notice.py`。
 
 ## 本机实测页面层级与控件归属（2026-10-27）
 

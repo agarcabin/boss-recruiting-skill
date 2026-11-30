@@ -30,7 +30,8 @@ import fast_assessment
 import hit_summary
 import recruiting_rules
 import run_safety
-from report_paths import profile_identity, report_filename
+import resume_archive
+from report_paths import profile_identity, profile_short_label, report_filename
 
 
 try:
@@ -39,10 +40,10 @@ except (AttributeError, OSError):
     pass
 
 CN_TZ = timezone(timedelta(hours=8))
-SUMMARY_HEADERS = ["录入时间", "候选人", "综合分", "判定", "判断时长", "优点", "缺点", "命中词", "触发方式", "招呼结果", "查看简历"]
+SUMMARY_HEADERS = ["录入时间", "候选人", "综合分", "判定", "判断时长", "优点", "缺点", "原因", "触发方式", "招呼结果", "查看简历"]
 DETAIL_HEADERS = ["录入时间", "项目", "岗位", "运行编号", "候选人", "候选人标识哈希", "开始时间", "结束时间",
                   "判断时长", "判断时长（秒）", "列表分", "列表依据", "电子简历分", "电子简历依据",
-                  "附件简历分", "附件依据", "综合分", "硬条件", "硬条件例外授权", "判定", "发送状态", "优点", "缺点", "命中词",
+                  "附件简历分", "附件依据", "综合分", "硬条件", "硬条件例外授权", "判定", "发送状态", "优点", "缺点", "原因",
                   "电子简历判断", "PDF归档", "PDF路径", "PDF说明",
                   "简历图片", "简历OCR文本", "简历OCR结果", "简历归档", "简历归档说明",
                   "同事去重", "首条同事招呼时间", "同事去重依据", "标注简历", "标注说明"]
@@ -54,6 +55,35 @@ YELLOW_FONT = "9C6500"
 
 def output(**data):
     print(json.dumps(data, ensure_ascii=False))
+
+
+def coworker_skip_label(db, row=None, coworker=None):
+    coworker = coworker if isinstance(coworker, dict) else {}
+    row = row or {}
+    try:
+        run = ledger.run_row(db, row["run_id"])
+        rules = recruiting_rules.run_rules(run)
+        days = int(rules.get("hr_job_config", {}).get("coworker_days", 7))
+    except (KeyError, TypeError, ValueError, OSError):
+        days = 7
+    greeting_at = str(coworker.get("first_greeting_at") or "").strip()
+    suffix = f"（{greeting_at}）" if greeting_at else ""
+    return f"同事沟通≤{days}天，跳过{suffix}"
+
+
+def report_row_style(row, label=""):
+    def value(name):
+        if isinstance(row, dict):
+            return row.get(name)
+        keys = row.keys()
+        return row[name] if name in keys else None
+
+    actual_status = str(value("actual_send_status") or value("send_status") or "")
+    if actual_status == "sent":
+        return GREEN_FILL, GREEN_FONT
+    if actual_status == "unknown" or value("decision") == "review":
+        return YELLOW_FILL, YELLOW_FONT
+    return None
 
 
 def table(db):
@@ -271,13 +301,20 @@ def _render_workbook(db, root: Path, started_at: str, filename: str | None = Non
             coworker.get('action') or {'empty':'明确无记录','records':'已读取记录','unavailable':'读取不清'}.get(coworker.get('state'),'未核验'))
         coworker_skipped = (coworker.get("action") == "skip" or json.loads(row["eligibility_json"] or "{}").get("trigger")=="coworker_skip") and row["decision"] == "skip"
         coworker_unknown=json.loads(row["eligibility_json"] or "{}").get("trigger")=="coworker_unknown"
-        label = "重复跳过" if coworker_skipped else "同事检查待处理" if coworker_unknown else decision_label(row["decision"])
+        label = coworker_skip_label(db, row, coworker) if coworker_skipped else "同事检查待处理" if coworker_unknown else decision_label(row["decision"])
         score_incomplete=json.loads(row['eligibility_json'] or '{}').get('trigger')=='score_incomplete'
         if score_incomplete:label='未完整评分'
         overall_score = None if coworker_skipped or coworker_unknown or score_incomplete else row["overall_score"]
-        hits=json.loads(row['eligibility_json'] or '{}').get('hits',[])
+        eligibility=json.loads(row['eligibility_json'] or '{}')
+        hits=eligibility.get('hits',[])
+        reason=hit_summary.reason(
+            row["decision"],
+            eligibility,
+            sent=row["actual_send_status"]=="sent",
+            coworker=coworker,
+        )
         summary_values=dict(录入时间=entered_at,候选人=row["candidate_name"],综合分=overall_score,判定=label,
-            判断时长=duration,命中词=hit_summary.grouped(hits),
+            判断时长=duration,原因=reason,
             触发方式=json.loads(row["eligibility_json"] or "{}").get("trigger","score"),
             招呼结果=message_summary(db,row),查看简历="查看名片" if row["evaluation_mode"]=="card" else "查看简历")
         if show_pros_cons:
@@ -302,7 +339,7 @@ def _render_workbook(db, root: Path, started_at: str, filename: str | None = Non
                         "符合" if row["hard_requirements"] == "true" else "未确认/不符",
                         row["hard_requirement_override_note"] if row["hard_requirement_override"] == "true" else "否",
                         label,
-                        row["send_status"], row["pros"], row["cons"], hit_summary.grouped(hits),
+                        row["send_status"], row["pros"], row["cons"], reason,
                         "未评估（同事去重）" if coworker_skipped else ("开启" if row["electronic_enabled"] else "关闭"),
                         row["pdf_status"], row["pdf_path"] or "", row["pdf_note"] or "",
                         row["resume_image_path"] or "", row["resume_ocr_text_path"] or "",
@@ -310,7 +347,7 @@ def _render_workbook(db, root: Path, started_at: str, filename: str | None = Non
                         row["resume_archive_note"] or "", coworker_label,
                         coworker.get("first_greeting_at") or "", coworker.get("evidence", ""),
                         marked or '',row['resume_highlight_note'] or ''])
-        style = (GREEN_FILL,GREEN_FONT) if daily_metrics.confirmed_sent(row) else decision_style("review") if row["decision"]=="review" else None
+        style = report_row_style(row, label)
         if style:
             fill, font_color = style
             for cell in summary[summary.max_row]:
@@ -413,7 +450,13 @@ def record(db, args, payload=None):
                 payload.pop('electronic',None);payload.pop('resume_evidence',None)
             unscored=dict(eligible=False,score=0,trigger='coworker_skip' if checked.get('skip') else 'coworker_unknown',hits=recruiting_rules.worker_match(rules,payload)['hits'] if rules.get('mode')=='worker_resume' else [],requirements={})
     if payload.get("overall_score") is not None:payload.setdefault("score_before_experience",payload["overall_score"])
-    result=unscored or (None if list_unchecked or rules.get('mode')=='worker_resume' else fast_assessment.evaluate(rules,payload,recruiting_rules.positive_hits))
+    result=unscored or (
+        None
+        if list_unchecked
+        or rules.get('mode')=='worker_resume'
+        or not recruiting_rules.direct_fast_scoring_enabled(rules)
+        else fast_assessment.evaluate(rules,payload,recruiting_rules.positive_hits)
+    )
     if result and result.get('method')=='direct_rule':payload=fast_assessment.fill(payload,result)
     if result is None:result=recruiting_rules.evaluate(rules,payload,run['min_score'])
     if rules.get("policy","legacy") != "legacy":
@@ -446,7 +489,10 @@ def record(db, args, payload=None):
         resume_diagnostics.record(db,args.run,payload['candidate_id'],'电子简历读取/保存',save_failure_note)
     if scores["resume_evidence"]:
         try:
-            resume_paths = archive_resume_files(args.output_root,payload["started_at"],str(payload["candidate_name"]).strip(),digest,scores["resume_evidence"])
+            sent = db.execute('SELECT status FROM candidates WHERE run_id=? AND candidate_hash=?', (args.run,digest)).fetchone()
+            resume_paths = archive_resume_files(args.output_root,payload["started_at"],str(payload["candidate_name"]).strip(),digest,scores["resume_evidence"],
+                                                resume_archive.category(result, sent['status'] if sent else 'assessed'),
+                                                job_label=profile_short_label(run["profile_path"]))
             payload["resume_evidence"] = dict(image=resume_paths[0],ocr_text=resume_paths[1],ocr_json=resume_paths[2])
         except (ValueError,OSError) as exc:
             warnings.append('简历归档待补：'+str(exc))
@@ -557,6 +603,11 @@ def sync(db, args):
     path = None
     warnings = []
     try:
+        archived = db.execute('SELECT * FROM assessments WHERE run_id=? AND candidate_hash=?', (args.run,digest)).fetchone()
+        resume_archive.reclassify(db, archived, daily_dir(args.output_root, row['started_at']))
+    except (OSError, ValueError) as exc:
+        warnings.append('简历图片分类待补：' + str(exc))
+    try:
         path = workbook(db, args.output_root, row["started_at"], profile_path=run["profile_path"])
         report_batch.mark_written(db,args.run,digest)
     except (OSError, ValueError) as exc:
@@ -585,8 +636,8 @@ def archive(db, args):
         raise ValueError(f"pdf_unreadable: {exc}") from exc
     folder = daily_dir(args.output_root, row["started_at"])
     folder.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", row["candidate_name"]).strip(" .")[:40] or "候选人"
-    target = folder / f"{safe_name}-{digest[:10]}.pdf"
+    stem = archive_stem(row["candidate_name"], profile_short_label(run["profile_path"]))
+    target = folder / f"{stem}-{digest[:10]}.pdf"
     if target.exists():
         if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
             raise ValueError("archive_filename_collision")
@@ -610,6 +661,12 @@ def safe_candidate_name(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")[:40] or "候选人"
 
 
+def archive_stem(candidate_name: str, job_label: str = "") -> str:
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(job_label or "")).strip(" .")[:30]
+    name = safe_candidate_name(candidate_name)
+    return label + "-" + name if label else name
+
+
 def copy_atomic(source: Path, target: Path) -> None:
     if target.exists():
         if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
@@ -631,6 +688,8 @@ def archive_resume_files(
     candidate_name: str,
     digest: str,
     evidence: dict,
+    category: str = '未招呼简历',
+    job_label: str = '',
 ) -> tuple[str, str, str | None]:
     image = Path(str(evidence.get("image", "")))
     ocr_text = Path(str(evidence.get("ocr_text", "")))
@@ -653,14 +712,14 @@ def archive_resume_files(
             raise ValueError("resume_ocr_json_invalid") from exc
 
     folder = daily_dir(root, started_at)
-    image_folder = folder / "简历图片"
+    image_folder = resume_archive.image_folder(folder, category)
     ocr_folder = folder / "简历OCR"
     image_folder.mkdir(parents=True, exist_ok=True)
     ocr_folder.mkdir(parents=True, exist_ok=True)
-    safe_name = safe_candidate_name(candidate_name)
-    target_image = image_folder / f"{safe_name}-{digest[:10]}.png"
-    target_text = ocr_folder / f"{safe_name}-{digest[:10]}.ocr.txt"
-    target_json = ocr_folder / f"{safe_name}-{digest[:10]}.ocr.json"
+    stem = archive_stem(candidate_name, job_label)
+    target_image = image_folder / f"{stem}-{digest[:10]}.png"
+    target_text = ocr_folder / f"{stem}-{digest[:10]}.ocr.txt"
+    target_json = ocr_folder / f"{stem}-{digest[:10]}.ocr.json"
     copy_atomic(image, target_image)
     copy_atomic(ocr_text, target_text)
     if ocr_json:
@@ -685,6 +744,8 @@ def archive_resume(db, args):
             "ocr_text": args.ocr_text,
             "ocr_json": args.ocr_json,
         },
+        resume_archive.category(json.loads(row['eligibility_json'] or '{}'), row['send_status']),
+        job_label=profile_short_label(run["profile_path"]),
     )
     db.execute("""UPDATE assessments SET resume_image_path=?,resume_ocr_text_path=?,
         resume_ocr_json_path=?,resume_archive_status='saved',resume_archive_note='',

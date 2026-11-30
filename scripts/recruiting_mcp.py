@@ -134,6 +134,32 @@ def _ps_json(
     return json.loads(completed.stdout)
 
 
+def _uia3_json(*args: str, timeout: int = 40, env: dict[str, str] | None = None) -> dict[str, Any]:
+    run_env = os.environ.copy()
+    run_env["LOCALAPPDATA"] = str(_LOCAL_APP_DATA)
+    run_env["BOSS_STATE_DIR"] = str(STATE_DIR)
+    if env:
+        run_env.update(env)
+    completed = subprocess.run(
+        [
+            str(SKILL_ROOT / "runtime" / "win-x64" / "python" / "python.exe"),
+            str(SKILL_ROOT / "scripts" / "uia3_engine.py"),
+            *map(str, args),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=run_env,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    if completed.returncode:
+        raise ValueError((completed.stderr or completed.stdout or "uia3_engine_failed")[-1200:])
+    return json.loads(completed.stdout)
+
+
 def _active_runs(db: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = db.execute(
         """SELECT r.run_id,r.profile_path,r.target,rc.state
@@ -522,9 +548,12 @@ def recruiting_start(
     with _connect() as db:
         active = _active_runs(db)
     try:
-        resolved = _ps_json(
-            "resolve-recruiting-window.ps1", "-ChatTitle", str(plan_title)
-        )
+        if os.environ.get("BOSS_UIA_BACKEND", "uia3").strip().lower() != "uia2":
+            resolved = _uia3_json("resolve-window", "--chat-title", str(plan_title))
+        else:
+            resolved = _ps_json(
+                "resolve-recruiting-window.ps1", "-ChatTitle", str(plan_title)
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         resolved = {"state": "unavailable", "reason": str(exc)[-300:]}
     if resolved.get("state") != "resolved":
@@ -539,15 +568,26 @@ def recruiting_start(
     hwnd = int(resolved["window"]["hwnd"])
     binding = SKILL_ROOT / "runtime" / f"mcp-binding-{int(time.time())}.json"
     try:
-        bound = _ps_json(
-            "bind-boss-browser.ps1",
-            "-WindowHandle",
-            str(hwnd),
-            "-ChatTitle",
-            str(plan_title),
-            "-OutputFile",
-            str(binding),
-        )
+        if os.environ.get("BOSS_UIA_BACKEND", "uia3").strip().lower() != "uia2":
+            bound = _uia3_json(
+                "bind",
+                "--hwnd",
+                str(hwnd),
+                "--chat-title",
+                str(plan_title),
+                "--output-file",
+                str(binding),
+            )
+        else:
+            bound = _ps_json(
+                "bind-boss-browser.ps1",
+                "-WindowHandle",
+                str(hwnd),
+                "-ChatTitle",
+                str(plan_title),
+                "-OutputFile",
+                str(binding),
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return {
             "state": "blocked",
@@ -557,14 +597,24 @@ def recruiting_start(
             "active_runs": active,
         }
     try:
-        page = _ps_json(
-            "workflow-uia.ps1",
-            "-Action",
-            "PageJob",
-            "-WindowHandle",
-            str(hwnd),
-            env={"BOSS_BROWSER_BINDING": str(binding)},
-        )
+        if os.environ.get("BOSS_UIA_BACKEND", "uia3").strip().lower() != "uia2":
+            page = _uia3_json(
+                "query",
+                "--action",
+                "PageJob",
+                "--hwnd",
+                str(hwnd),
+                env={"BOSS_BROWSER_BINDING": str(binding)},
+            )
+        else:
+            page = _ps_json(
+                "workflow-uia.ps1",
+                "-Action",
+                "PageJob",
+                "-WindowHandle",
+                str(hwnd),
+                env={"BOSS_BROWSER_BINDING": str(binding)},
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         page = {"state": "unknown", "reason": str(exc)[-300:], "display_name": None}
     page_name = page.get("display_name")

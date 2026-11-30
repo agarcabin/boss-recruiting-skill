@@ -248,7 +248,7 @@ class ExcelIntegration(unittest.TestCase):
     def test_actual_connections_and_first_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);wb=Workbook();ws=wb.active;ws.title='候选人简报'
-            ws.append(['测试统计']);ws.append(['录入时间','候选人','综合分','判定','判断时长','优点','缺点','命中词','触发方式','招呼结果','查看简历','原图'])
+            ws.append(['测试统计']);ws.append(['录入时间','候选人','综合分','判定','判断时长','优点','缺点','原因','触发方式','招呼结果','查看简历','原图'])
             ws.append(['10:00','虚构测试人',60,'简历不合格','12秒','','','组装','','skipped','未保存','未保存'])
             ws.column_dimensions['F'].width=48
             ws.column_dimensions['G'].width=48

@@ -91,7 +91,7 @@ def parse(prompt,projects,at=None):
     return dict(state='ready_to_start',startup_mode='direct',profile=project['profile'],company=project['company'],position=project['position'],position_display=project.get('position_display',project['position']),display_name=project.get('display_name'),provenance=project.get('provenance'),
                 target=target,max_views=max_views,chat_title=f"{project['company']} {project['position']} - {at.astimezone(timezone(timedelta(hours=8))).date().isoformat()}",
                 approval_warning=project.get('approval')!='approved',views_explicit=bool(viewing),greetings_explicit=bool(greeting),
-                next_actions=['set_current_chat_title','collapse_chat_sidebar','open_boss_in_codex','confirm_already_logged_in_prompt_if_present','start_direct_run'])
+                next_actions=['set_current_chat_title','collapse_chat_sidebar','bind_existing_boss_in_codex_or_open_if_missing','confirm_already_logged_in_prompt_if_present','start_direct_run'])
 
 
 def prepare(prompt, db_path=None, root=None):
@@ -126,7 +126,8 @@ def prepare(prompt, db_path=None, root=None):
         if selected:
             if latest.get('resumable') and latest.get('run_state') in ('running','paused','login_required'):
                 plan = dict(state='ready_to_resume', profile=selected['profile'], run_id=latest['run_id'],
-                            company=selected['company'], position=selected['position'], next_actions=['resume_existing_run'])
+                            company=selected['company'], position=selected['position'],
+                            next_actions=['bind_existing_boss_in_codex_or_open_if_missing','resume_existing_run'])
             else:
                 plan = parse(selected['company']+' '+selected['position'], [selected])
         else:

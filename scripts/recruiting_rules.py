@@ -167,6 +167,17 @@ def evaluate(rules: dict, payload: dict, min_score: int) -> dict:
     eligible = hard and (by_keyword or by_score)
     return dict(eligible=eligible,score=score,trigger=('both' if by_keyword and by_score else 'keyword' if by_keyword else 'score') if eligible else 'none',hits=hits,requirements=statuses)
 
+
+def direct_fast_scoring_enabled(rules):
+    config = rules.get("hr_job_config", {})
+    return not any((
+        rules.get("ai_pros_cons") is True,
+        config.get("ai_total_review") is True,
+        config.get("overall_review") is True,
+        config.get("overall_review_on_pass") is True,
+    ))
+
+
 def run_rules(run) -> dict:
     import project_vault
     return project_vault.normalize(json.loads(run['rule_snapshot'] or '{}')) if 'rule_snapshot' in run.keys() else {}
