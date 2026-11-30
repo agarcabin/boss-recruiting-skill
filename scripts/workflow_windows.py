@@ -30,6 +30,8 @@ class WindowsAdapter:
         self.folder=workflow_dir(run)
 
     def invoke_preserving_foreground(self, target, action="Invoke"):
+        if uia_backend() == "uia2":
+            return self.invoke(target, action)
         previous = focus_guard.foreground_window()
         if previous == self.hwnd:
             return self.invoke(target, action)
@@ -246,6 +248,7 @@ class WindowsAdapter:
 
     @focus_trace.traced("open")
     def open(self,candidate,mode):
+        focus_trace.checkpoint("open_start")
         self.hwnd=candidate.get('hwnd',self.hwnd)
         if mode in ('resume','worker_resume'):
             self.dismiss_related()
@@ -256,10 +259,14 @@ class WindowsAdapter:
                     candidate=dict(candidate,open_target=fresh['match']['target'],already_open=False)
                 if not candidate.get('already_open'):
                     if not candidate.get('open_target'):raise ValueError('resume_open_control_not_available')
+                    focus_trace.checkpoint("resume_open_click_start")
                     self.invoke(candidate['open_target'])
+                    focus_trace.checkpoint("resume_open_click_done")
                 self.detail_open=True
                 for attempt in range(5):
-                    if self.query('ResumePresence').get('document_target'):return
+                    if self.query('ResumePresence').get('document_target'):
+                        focus_trace.checkpoint("resume_open_confirmed")
+                        return
                     time.sleep(.2)
             raise ValueError('resume_not_opened')
 
@@ -420,13 +427,20 @@ class WindowsAdapter:
         # Full raw evidence remains local; requests contain facts once per visit.
         return result
 
+    @focus_trace.traced("send")
     def send(self,candidate,mode):
+        focus_trace.checkpoint("send_start")
         found=self.query('Greeting',candidate if mode=='card' else None)
+        focus_trace.checkpoint("send_greeting_query_done",state=found.get('state'))
         if found['state']!='found':return dict(state='not-sent',reason='greeting_control_unavailable')
         if found['match']['label']!='打招呼':return dict(state='not-sent',reason='platform_already_contacted')
+        focus_trace.checkpoint("send_click_start")
         self.invoke(found['match']['target'])
+        focus_trace.checkpoint("send_click_done")
         for attempt in range(3):
+            focus_trace.checkpoint("send_verify_start",attempt=attempt)
             result=self.verify(candidate,mode)
+            focus_trace.checkpoint("send_verify_done",attempt=attempt,state=result.get('state'))
             if result['state']=='sent':return result
             time.sleep(.2)
         return dict(state='unknown')
@@ -438,7 +452,9 @@ class WindowsAdapter:
             return dict(state='not-sent',may_retry=True)
         return dict(state='unknown')
 
+    @focus_trace.traced("favorite")
     def favorite(self,candidate,mode):
+        focus_trace.checkpoint("favorite_start")
         if not ui_features.favorite_eligible(self.db,self.run,ledger.run_candidate_hash(self.db,self.run,candidate['candidate_id'])):
             return dict(state='not_applicable')
         if mode=='card' and not self.detail_open:
@@ -448,15 +464,22 @@ class WindowsAdapter:
 
     @focus_trace.traced("close")
     def close(self):
+        focus_trace.checkpoint("close_start")
         self.detail_open=bool(self.query('ResumePresence').get('document_target'))
+        focus_trace.checkpoint("close_presence_done",open=self.detail_open)
         if not self.detail_open:return
         found=self.query('Close')
-        if found['state']=='found':self.invoke(found['match']['target'])
+        focus_trace.checkpoint("close_control_query_done",state=found.get('state'))
+        if found['state']=='found':
+            focus_trace.checkpoint("close_click_start")
+            self.invoke(found['match']['target'])
+            focus_trace.checkpoint("close_click_done")
         else:
             document=self.query('ResumePresence').get('document_target')
             if not document:raise ValueError('resume_close_control_unavailable')
             self.invoke(document,'Key','Escape')
         self.detail_open=False
+        focus_trace.checkpoint("close_done")
 
     def prefilter(self,candidate):
         folder=self.folder/('prefilter-'+uuid.uuid4().hex)
@@ -476,6 +499,7 @@ class WindowsAdapter:
 
     @focus_trace.traced("next")
     def next(self,candidate,mode):
+        focus_trace.checkpoint("next_start",mode=mode)
         if mode=='worker_resume':self.detail_open=bool(self.query('ResumePresence').get('document_target'))
         if mode=='worker_resume' and self.detail_open:
             before=self.query('Resume');arrow=self.query('Next')
@@ -486,7 +510,10 @@ class WindowsAdapter:
                     if after.get('candidate_id') and after.get('candidate_id')!=before.get('candidate_id'):
                         return dict(next_candidate=dict(candidate_id=after['candidate_id'],candidate_name=after.get('candidate_name') or '姓名未暴露',hwnd=self.hwnd,already_open=True))
                     time.sleep(.2)
-            self.close();return dict(returned_to_list=True)
+            focus_trace.checkpoint("next_close_start")
+            self.close()
+            focus_trace.checkpoint("next_close_done")
+            return dict(returned_to_list=True)
         # Prefer the existing next arrow only for the immediate list successor.
         if mode=='resume' and self.detail_open:
             selection=self.query('Select',processed=self.processed+[candidate['card_runtime']])
@@ -503,4 +530,6 @@ class WindowsAdapter:
                         if after.get('document_target') and after!=before:
                             return dict(next_candidate=successor)
                         time.sleep(.2)
+        focus_trace.checkpoint("next_fallback_close_start")
         self.close()
+        focus_trace.checkpoint("next_fallback_close_done")

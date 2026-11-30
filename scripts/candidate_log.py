@@ -301,17 +301,21 @@ def _render_workbook(db, root: Path, started_at: str, filename: str | None = Non
             coworker.get('action') or {'empty':'明确无记录','records':'已读取记录','unavailable':'读取不清'}.get(coworker.get('state'),'未核验'))
         coworker_skipped = (coworker.get("action") == "skip" or json.loads(row["eligibility_json"] or "{}").get("trigger")=="coworker_skip") and row["decision"] == "skip"
         coworker_unknown=json.loads(row["eligibility_json"] or "{}").get("trigger")=="coworker_unknown"
-        label = coworker_skip_label(db, row, coworker) if coworker_skipped else "同事检查待处理" if coworker_unknown else decision_label(row["decision"])
+        label = "不匹配" if coworker_skipped else "同事检查待处理" if coworker_unknown else decision_label(row["decision"])
         score_incomplete=json.loads(row['eligibility_json'] or '{}').get('trigger')=='score_incomplete'
         if score_incomplete:label='未完整评分'
         overall_score = None if coworker_skipped or coworker_unknown or score_incomplete else row["overall_score"]
         eligibility=json.loads(row['eligibility_json'] or '{}')
         hits=eligibility.get('hits',[])
-        reason=hit_summary.reason(
-            row["decision"],
-            eligibility,
-            sent=row["actual_send_status"]=="sent",
-            coworker=coworker,
+        reason = (
+            coworker_skip_label(db, row, coworker)
+            if coworker_skipped
+            else hit_summary.reason(
+                row["decision"],
+                eligibility,
+                sent=row["actual_send_status"]=="sent",
+                coworker=coworker,
+            )
         )
         summary_values=dict(录入时间=entered_at,候选人=row["candidate_name"],综合分=overall_score,判定=label,
             判断时长=duration,原因=reason,

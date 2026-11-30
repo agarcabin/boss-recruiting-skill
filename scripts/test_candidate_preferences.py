@@ -18,13 +18,38 @@ class CandidatePreferenceTests(unittest.TestCase):
         )
         self.assertEqual(result["state"], "mismatch")
 
+    def test_intent_threshold_accepts_equal_or_stronger_level(self):
+        thresholds = {
+            "一般": ("一般", "较强", "强", "很强"),
+            "较强": ("较强", "强", "很强"),
+            "强": ("强", "很强"),
+            "很强": ("很强",),
+        }
+        levels = ("一般", "较强", "强", "很强")
+        for threshold, accepted in thresholds.items():
+            for value in levels:
+                with self.subTest(threshold=threshold, value=value):
+                    result = candidate_preferences.evaluate_intent(
+                        True, [threshold], f"求职意愿：{value}"
+                    )
+                    expected = "match" if value in accepted else "mismatch"
+                    self.assertEqual(result["state"], expected)
+
+    def test_intent_multiple_values_use_lowest_configured_threshold(self):
+        for value in ("较强", "强", "很强"):
+            with self.subTest(value=value):
+                result = candidate_preferences.evaluate_intent(
+                    True, ["较强", "强"], f"求职意愿：{value}"
+                )
+                self.assertEqual(result["state"], "match")
+
     def test_intent_unknown_without_value(self):
         result = candidate_preferences.evaluate_intent(
             True, ["较强", "强"], "BOSS牛人分析器\n偏好工作地点：温州"
         )
         self.assertEqual(result["state"], "unknown")
 
-    def test_communication_rate_must_strictly_exceed_threshold(self):
+    def test_communication_rate_passes_at_or_above_threshold(self):
         self.assertEqual(
             candidate_preferences.evaluate_communication_boss(
                 True, 80, "pass", "沟通率：85%"
@@ -35,7 +60,7 @@ class CandidatePreferenceTests(unittest.TestCase):
             candidate_preferences.evaluate_communication_boss(
                 True, 80, "pass", "沟通率：80%"
             )["state"],
-            "mismatch",
+            "match",
         )
         self.assertEqual(
             candidate_preferences.evaluate_communication_boss(

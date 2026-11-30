@@ -38,6 +38,27 @@ kernel32.QueryFullProcessImageNameW.argtypes = (
 kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
 
 
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+user32.GetGUIThreadInfo.argtypes = (
+    wintypes.DWORD,
+    ctypes.POINTER(GUITHREADINFO),
+)
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
+
+
 def _window_text(hwnd, kind):
     if kind == "title":
         length = max(0, user32.GetWindowTextLengthW(hwnd))
@@ -71,6 +92,14 @@ def _snapshot():
     thread_id = 0
     if hwnd:
         thread_id = int(user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)))
+    focus_hwnd = active_hwnd = caret_hwnd = 0
+    if thread_id:
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            focus_hwnd = int(info.hwndFocus or 0)
+            active_hwnd = int(info.hwndActive or 0)
+            caret_hwnd = int(info.hwndCaret or 0)
     return {
         "at": round(time.time(), 6),
         "hwnd": hwnd,
@@ -79,6 +108,11 @@ def _snapshot():
         "title": _window_text(hwnd, "title") if hwnd else "",
         "class": _window_text(hwnd, "class") if hwnd else "",
         "process": _process_path(pid.value),
+        "focus_hwnd": focus_hwnd,
+        "focus_title": _window_text(focus_hwnd, "title") if focus_hwnd else "",
+        "focus_class": _window_text(focus_hwnd, "class") if focus_hwnd else "",
+        "active_hwnd": active_hwnd,
+        "caret_hwnd": caret_hwnd,
     }
 
 

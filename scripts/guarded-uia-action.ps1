@@ -65,6 +65,7 @@ public class BossForegroundRestore {
  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool on);
  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+ [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
 }
 '@
 }
@@ -72,7 +73,8 @@ function Restore-BossForeground([long]$Previous){
  if(!$Previous){return $false}
  $current=[long][BossForegroundRestore]::GetForegroundWindow()
  if($current -eq $Previous){return $false}
- if($current -ne [long]$t.hwnd){return $false}
+ $currentRoot=[long][BossForegroundRestore]::GetAncestor([IntPtr]$current,2)
+ if($current -ne [long]$t.hwnd -and $currentRoot -ne [long]$t.hwnd){return $false}
  if(![BossForegroundRestore]::IsWindow([IntPtr]$Previous)){return $false}
  $process=0
  $targetThread=[BossForegroundRestore]::GetWindowThreadProcessId([IntPtr]$Previous,[ref]$process)

@@ -4,7 +4,7 @@ import re
 
 _INTENT = re.compile(
     r'求职意愿\s*(?:(?:为|是)\s*)?[：:]?\s*'
-    r'(较强|强|一般|较低|低)'
+    r'(很强|较强|强|一般|较低|低)'
 )
 _ANALYZER = re.compile(r'(?:BOSS)?牛人分析器|查看全部\d+项分析')
 _COMMUNICATION_BOSS = re.compile(
@@ -19,6 +19,7 @@ _COMMUNICATION_RATE = re.compile(
     r'(\d{1,3}(?:\.\d+)?)\s*(?:%|％|分|以上|及以上)?'
 )
 _VIP_OC_OCR = re.compile(r'(?:V[I1]P|/IP|IP)专[享亭]', re.I)
+_INTENT_RANK = {'一般': 1, '较强': 2, '强': 3, '很强': 4}
 
 
 def _normalize(text):
@@ -52,10 +53,12 @@ def evaluate_intent(enabled, accepted, text):
         return dict(state='unknown', values=values,
                     reason='牛人分析器求职意愿存在冲突')
     value = values[0]
-    if value not in set(accepted):
+    accepted = [item for item in accepted if item in _INTENT_RANK]
+    minimum = min((_INTENT_RANK[item] for item in accepted), default=None)
+    if minimum is None or _INTENT_RANK[value] < minimum:
         return dict(state='mismatch', observed=value,
-                    reason=f'求职意愿为{value}，不属于允许的{"、".join(accepted)}')
-    return dict(state='match', observed=value, reason='求职意愿符合要求')
+                    reason=f'求职意愿为{value}，低于岗位最低要求{"、".join(accepted)}')
+    return dict(state='match', observed=value, reason='求职意愿达到岗位最低要求')
 
 
 def evaluate_communication_boss(enabled, minimum, unknown_policy, text):
@@ -84,8 +87,8 @@ def evaluate_communication_boss(enabled, minimum, unknown_policy, text):
         return dict(state='absent', values=values,
                     reason='牛人分析器沟通Boss百分位存在冲突，按符合处理')
     value = values[0]
-    if value > minimum:
+    if value >= minimum:
         return dict(state='match', observed=value,
-                    reason=f'沟通Boss超过{value:g}%的同类牛人，高于门槛{minimum:g}%')
+                    reason=f'沟通Boss超过{value:g}%的同类牛人，达到门槛{minimum:g}%')
     return dict(state='mismatch', observed=value,
-                reason=f'沟通Boss超过{value:g}%的同类牛人，未超过门槛{minimum:g}%')
+                reason=f'沟通Boss超过{value:g}%的同类牛人，低于门槛{minimum:g}%')

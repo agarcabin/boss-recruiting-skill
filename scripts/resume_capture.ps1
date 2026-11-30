@@ -42,6 +42,8 @@ public static class ResumeCaptureDpi {
     public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr handle, out WindowRect rect);
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr handle, IntPtr deviceContext, uint flags);
 }
 "@
 
@@ -312,37 +314,66 @@ function Get-CaptureGeometry($Context) {
     }
 }
 
-function Save-Screenshot([string]$Path, $Geometry) {
-    $bitmap = New-Object System.Drawing.Bitmap($Geometry.width, $Geometry.height)
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+function Save-WindowScreenshot([string]$Path, $Geometry) {
+    $hostRect = New-Object ResumeCaptureDpi+WindowRect
+    if (![ResumeCaptureDpi]::GetWindowRect([IntPtr]$WindowHandle, [ref]$hostRect)) {
+        throw 'capture_window_rect_unavailable'
+    }
+    $hostWidth = $hostRect.Right - $hostRect.Left
+    $hostHeight = $hostRect.Bottom - $hostRect.Top
+    $full = New-Object System.Drawing.Bitmap($hostWidth, $hostHeight)
+    $graphics = [System.Drawing.Graphics]::FromImage($full)
     try {
-           Invoke-CaptureGuard {
-            $context=Get-ResumeScrollContext
-            if(!$context.present){throw $context.reason}
-            $current=Get-CaptureGeometry $context
-            foreach($key in @('left','top','width','height')){
-                if($current[$key] -ne $Geometry[$key]){throw 'resume_capture_geometry_changed'}
+        $deviceContext = $graphics.GetHdc()
+        try {
+            if (![ResumeCaptureDpi]::PrintWindow([IntPtr]$WindowHandle, $deviceContext, 2)) {
+                throw 'capture_window_print_failed'
             }
-            Assert-BossCaptureVisible $WindowHandle $Geometry
-            $graphics.CopyFromScreen(
-            $Geometry.left,
-            $Geometry.top,
-            0,
-            0,
-            $bitmap.Size,
-            [System.Drawing.CopyPixelOperation]::SourceCopy
+        }
+        finally {
+            $graphics.ReleaseHdc($deviceContext)
+        }
+        $source = [System.Drawing.Rectangle]::new(
+            [int]($Geometry.left - $hostRect.Left),
+            [int]($Geometry.top - $hostRect.Top),
+            [int]$Geometry.width,
+            [int]$Geometry.height
         )
-            Assert-BossCaptureVisible $WindowHandle $Geometry
-            $after=Get-CaptureGeometry (Get-ResumeScrollContext)
-            foreach($key in @('left','top','width','height')){
-                if($after[$key] -ne $Geometry[$key]){throw 'resume_capture_geometry_changed'}
-            }
-            $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-           }
+        $cropped = New-Object System.Drawing.Bitmap($source.Width, $source.Height)
+        $croppedGraphics = [System.Drawing.Graphics]::FromImage($cropped)
+        try {
+            $croppedGraphics.DrawImage(
+                $full,
+                [System.Drawing.Rectangle]::new(0, 0, $source.Width, $source.Height),
+                $source,
+                [System.Drawing.GraphicsUnit]::Pixel
+            )
+            $cropped.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+        }
+        finally {
+            $croppedGraphics.Dispose()
+            $cropped.Dispose()
+        }
     }
     finally {
         $graphics.Dispose()
-        $bitmap.Dispose()
+        $full.Dispose()
+    }
+}
+
+function Save-Screenshot([string]$Path, $Geometry) {
+    Invoke-CaptureGuard {
+        $context=Get-ResumeScrollContext
+        if(!$context.present){throw $context.reason}
+        $current=Get-CaptureGeometry $context
+        foreach($key in @('left','top','width','height')){
+            if($current[$key] -ne $Geometry[$key]){throw 'resume_capture_geometry_changed'}
+        }
+        Save-WindowScreenshot $Path $Geometry
+        $after=Get-CaptureGeometry (Get-ResumeScrollContext)
+        foreach($key in @('left','top','width','height')){
+            if($after[$key] -ne $Geometry[$key]){throw 'resume_capture_geometry_changed'}
+        }
     }
 }
 
