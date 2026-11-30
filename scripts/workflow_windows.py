@@ -58,21 +58,61 @@ class WindowsAdapter:
             raise subprocess.TimeoutExpired('coworker_check',10)
         time.sleep(seconds)
 
+    def restore_background_foreground(self, previous, source):
+        """Undo focus changes caused by read-only UIA helper processes."""
+        previous = int(previous or 0)
+        if not previous or previous == int(self.hwnd or 0):
+            return False
+        current = focus_guard.foreground_window()
+        if current == previous:
+            return False
+        focus_trace.checkpoint(
+            "uia_foreground_restore_start",
+            source=source,
+            previous=previous,
+            current=current,
+        )
+        if not focus_guard.restore_foreground(previous):
+            focus_trace.checkpoint(
+                "uia_foreground_restore_failed",
+                source=source,
+                previous=previous,
+                current=focus_guard.foreground_window(),
+            )
+            raise capture_control.CaptureInterrupted(
+                "后台 UIA 查询结束后无法恢复原前台窗口，已暂停；请返回原应用后回复继续。",
+                normal=True,
+            )
+        focus_trace.checkpoint(
+            "uia_foreground_restored",
+            source=source,
+            previous=previous,
+        )
+        return True
+
     def ps(self,name,*args):
         command=powershell_host.command(Path(__file__).with_name(name),*args)
-        done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
-        if done.returncode and name=='workflow-uia.ps1' and 'boss_document_unavailable' in done.stderr:
-            self.operation_sleep(.2)
+        previous=focus_guard.foreground_window()
+        try:
             done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
-        if done.returncode:raise RuntimeError(done.stderr[-1800:])
-        return json.loads(done.stdout)
+            if done.returncode and name=='workflow-uia.ps1' and 'boss_document_unavailable' in done.stderr:
+                self.operation_sleep(.2)
+                done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
+            if done.returncode:raise RuntimeError(done.stderr[-1800:])
+            return json.loads(done.stdout)
+        finally:
+            self.restore_background_foreground(previous,name)
 
     def uia3(self,*args,timeout=20):
         command=[str(uia3_runtime()),str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
-        done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
-                            timeout=self.operation_timeout(timeout),**hidden_options())
-        if done.returncode:raise RuntimeError(done.stderr[-1800:])
-        return json.loads(done.stdout)
+        previous=focus_guard.foreground_window()
+        try:
+            done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
+                                timeout=self.operation_timeout(timeout),**hidden_options())
+            if done.returncode:raise RuntimeError(done.stderr[-1800:])
+            return json.loads(done.stdout)
+        finally:
+            self.restore_background_foreground(previous,'uia3_engine.py')
 
     def query(self,action,candidate=None,processed=None):
         if not getattr(self, 'recommendation_ready', False):

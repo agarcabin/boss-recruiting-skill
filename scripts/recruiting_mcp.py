@@ -389,6 +389,27 @@ def _expected_id(request: dict[str, Any]) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _validate_handoff_response(
+    kind: str | None, request: dict[str, Any], response: dict[str, Any]
+) -> None:
+    """Reject malformed responses before the runner has to interpret them."""
+    evidence = request.get("evidence") or {}
+    if kind == "overall_review":
+        import overall_review
+
+        overall_review.validate(response, evidence)
+    elif kind == "misjudgment_review":
+        import misjudgment_review
+
+        misjudgment_review.validate(response, evidence)
+    elif kind == "summary":
+        if any(
+            not isinstance(response.get(key), str) or not response[key].strip()
+            for key in ("pros", "cons")
+        ):
+            raise ValueError("summary_requires_pros_and_cons")
+
+
 @mcp.tool()
 def recruiting_runs(limit: int = 5) -> dict[str, Any]:
     """List recent recruiting runs with control state and greeting counts."""
@@ -445,6 +466,7 @@ def recruiting_respond(run_id: str, response: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{key}_mismatch")
         if not isinstance(response, dict) or not response:
             raise ValueError("empty_response")
+        _validate_handoff_response(pending["kind"], pending["request"], response)
         path = Path(pending["response_file"])
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")

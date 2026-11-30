@@ -2,7 +2,7 @@
 import json,sqlite3,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-import group_policy,hit_summary,report_store,run_admission,vault_crypto
+import group_policy,hit_summary,recruiting_mcp,report_store,run_admission,vault_crypto
 
 class StartupMenuTests(unittest.TestCase):
     def projects(self):
@@ -74,6 +74,48 @@ class SummaryTests(unittest.TestCase):
     def test_multiple_dictionaries_keep_group_labels(self):
         hits=[dict(word='仓管',group='A'),dict(word='Excel',group='B')]
         self.assertEqual(hit_summary.grouped(hits),'A组：仓管；B组：Excel')
+
+
+class McpResponseValidationTests(unittest.TestCase):
+    def request(self):
+        return {
+            "kind": "overall_review",
+            "evidence": {
+                "request_id": "request-1",
+                "full_resume": "44岁\n装配工程师\n求职意愿强",
+            },
+        }
+
+    def response(self, **changes):
+        value = {
+            "request_id": "request-1",
+            "suitable": False,
+            "reason": "年龄超过岗位上限",
+            "pros": "具备装配经历",
+            "cons": "年龄超限",
+            "quotes": ["44岁", "装配工程师"],
+        }
+        value.update(changes)
+        return value
+
+    def test_overall_review_accepts_contract_shape(self):
+        recruiting_mcp._validate_handoff_response(
+            "overall_review", self.request(), self.response()
+        )
+
+    def test_overall_review_rejects_list_pros_before_writing_response(self):
+        with self.assertRaisesRegex(ValueError, "reason_pros_cons"):
+            recruiting_mcp._validate_handoff_response(
+                "overall_review",
+                self.request(),
+                self.response(pros=["具备装配经历"]),
+            )
+
+    def test_summary_requires_nonempty_strings(self):
+        with self.assertRaisesRegex(ValueError, "summary_requires_pros_and_cons"):
+            recruiting_mcp._validate_handoff_response(
+                "summary", {"evidence": {}}, {"pros": [], "cons": ""}
+            )
 
 class AdmissionTests(unittest.TestCase):
     def setUp(self):
