@@ -1,7 +1,7 @@
 """Windows UIA adapter for the continuous scheduler; no CUA/DOM or model API."""
 from pathlib import Path
 import hashlib,json,os,subprocess,time,uuid
-import ledger,powershell_host,safe_action,ui_features,capture_resume,card_observation,fast_assessment,recruiting_rules
+import ledger,powershell_host,safe_action,ui_features,capture_resume,capture_control,card_observation,fast_assessment,recruiting_rules,focus_trace,focus_guard
 from windows_process import hidden_options
 from workflow_paths import workflow_dir
 
@@ -20,6 +20,16 @@ def resume_full_text(data, ocr_text=''):
         'keyword_text','resume_text','overview_text','expectation_text',
         'advantage_text','experience_text','education_text','project_text')]
     return '\n'.join(dict.fromkeys(part.strip() for part in parts if isinstance(part,str) and part.strip()))
+
+
+def require_manual_scroll_without_focus():
+    if focus_guard.foreground_is_bound():
+        return
+    focus_trace.checkpoint("manual_scroll_required")
+    raise capture_control.CaptureInterrupted(
+        "候选人列表已到当前可见区域末尾；为避免抢焦点，请手动向下滚动 BOSS 列表后回复继续。",
+        normal=True,
+    )
 
 
 class WindowsAdapter:
@@ -153,7 +163,9 @@ class WindowsAdapter:
         if self.query('RelatedClose').get('state')=='found':
             raise ValueError('related_recommendations_popup_not_closed')
 
+    @focus_trace.traced("select")
     def select(self,processed):
+        focus_trace.checkpoint("select_start")
         rules=recruiting_rules.run_rules(ledger.run_row(self.db,self.run))
         if rules.get('release_policy') == 1410 and self.allow_ocr and not getattr(self,'runtime_checked',False):
             import sys
@@ -163,9 +175,12 @@ class WindowsAdapter:
                 raise RuntimeError('ocr_runtime_not_ready: '+checked.stderr.decode('utf-8',errors='replace')[-800:])
             self.runtime_checked=True
         self.dismiss_related()
+        focus_trace.checkpoint("dismiss_related_done")
         if rules.get('page_layout_policy'):
             import page_layout
+            focus_trace.checkpoint("page_layout_start")
             page_layout.prepare(self)
+            focus_trace.checkpoint("page_layout_done")
         self.processed=processed
         if not getattr(self,'page_job_recorded',False):
             observed=self.query('PageJob')
@@ -180,20 +195,44 @@ class WindowsAdapter:
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',('boss_page_job/'+self.run,json.dumps(observed,ensure_ascii=False)))
             self.page_job_recorded=True
         for attempt in range(12):
+            focus_trace.checkpoint("select_query_start",attempt=attempt)
             result=self.query('Select',processed=processed)
+            focus_trace.checkpoint("select_query_done",attempt=attempt,state=result.get('state'))
             if result['state']=='candidate':
                 import card_layout
                 candidates=[card for card in result.get('candidates',[result['candidate']]) if not card_layout.promo(card)]
                 if rules.get('page_layout_policy'):
-                    candidate=card_layout.choose(candidates,processed)
+                    visible=[card for card in candidates if card.get('fully_visible',True)]
+                    candidate=card_layout.choose(visible or candidates,processed)
                     if candidate and not candidate.get('fully_visible',True):
-                        self.invoke(candidate['card_target'],'Reveal');time.sleep(.5);continue
-                    if candidate:self.hwnd=candidate['hwnd'];return candidate
+                        require_manual_scroll_without_focus()
+                        if result.get('scroll_target'):
+                            focus_trace.checkpoint("scroll_visible_candidate")
+                            self.invoke(result['scroll_target'],'ScrollNoActivate')
+                            focus_trace.checkpoint("scroll_visible_candidate_done")
+                            time.sleep(.5)
+                            continue
+                        focus_trace.checkpoint("reveal_fallback")
+                        self.invoke(candidate['card_target'],'Reveal')
+                        focus_trace.checkpoint("reveal_fallback_done")
+                        time.sleep(.5)
+                        continue
+                    if candidate:
+                        self.hwnd=candidate['hwnd']
+                        focus_trace.checkpoint("candidate_chosen",candidate=candidate.get('candidate_name'))
+                        return candidate
                 else:
                     candidate=candidates[0] if candidates else None
-                    if candidate:self.hwnd=candidate['hwnd'];return candidate
+                    if candidate:
+                        self.hwnd=candidate['hwnd']
+                        focus_trace.checkpoint("candidate_chosen",candidate=candidate.get('candidate_name'))
+                        return candidate
             if result.get('scroll_target'):
-                self.invoke(result['scroll_target'],'Scroll');time.sleep(.5)
+                require_manual_scroll_without_focus()
+                focus_trace.checkpoint("scroll_list_start")
+                self.invoke(result['scroll_target'],'ScrollNoActivate')
+                focus_trace.checkpoint("scroll_list_done")
+                time.sleep(.5)
             elif attempt<2:
                 time.sleep(.5)
             else:return None

@@ -7,6 +7,14 @@ import foreground_activity
 
 
 class FocusGuardTests(unittest.TestCase):
+    def test_foreground_is_bound_only_for_bound_window(self):
+        with patch.object(focus_guard, "_bound_window", return_value=200), \
+                patch.object(focus_guard, "_foreground_window", return_value=200):
+            self.assertTrue(focus_guard.foreground_is_bound())
+        with patch.object(focus_guard, "_bound_window", return_value=200), \
+                patch.object(focus_guard, "_foreground_window", return_value=100):
+            self.assertFalse(focus_guard.foreground_is_bound())
+
     def test_boss_foreground_skips_wait(self):
         with patch.object(focus_guard, "_bound_window", return_value=200):
             result = focus_guard.wait_for_safe(

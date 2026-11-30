@@ -62,6 +62,11 @@ def _foreground_window() -> int:
     return int(_user32.GetForegroundWindow() or 0)
 
 
+def foreground_is_bound() -> bool:
+    bound = _bound_window()
+    return bool(bound and _foreground_window() == bound)
+
+
 def _composition_visible() -> bool:
     if _user32 is None:
         return False
