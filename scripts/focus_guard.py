@@ -45,6 +45,8 @@ if os.name == "nt":
     _user32.SetForegroundWindow.restype = wintypes.BOOL
     _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
     _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+    _user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    _user32.SwitchToThisWindow.restype = None
     _user32.GetWindowThreadProcessId.argtypes = [
         wintypes.HWND,
         ctypes.POINTER(wintypes.DWORD),
@@ -95,27 +97,27 @@ def restore_foreground(hwnd, timeout_seconds=0.5) -> bool:
     previous = int(hwnd or 0)
     if _user32 is None or not previous or not _user32.IsWindow(previous):
         return False
-    if _foreground_window() == previous:
-        return True
     process_id = wintypes.DWORD()
     target_thread = _user32.GetWindowThreadProcessId(
         previous, ctypes.byref(process_id)
     )
     current_thread = _kernel32.GetCurrentThreadId()
-    attached = False
-    _user32.AllowSetForegroundWindow(0xFFFFFFFF)
-    if target_thread and target_thread != current_thread:
-        attached = _user32.AttachThreadInput(current_thread, target_thread, True)
-    try:
-        _user32.SetForegroundWindow(previous)
-    finally:
-        if attached:
-            _user32.AttachThreadInput(current_thread, target_thread, False)
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
     while time.monotonic() < deadline:
         if _foreground_window() == previous:
             return True
-        time.sleep(0.02)
+        attached = False
+        _user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        if target_thread and target_thread != current_thread:
+            attached = _user32.AttachThreadInput(current_thread, target_thread, True)
+        try:
+            _user32.SetForegroundWindow(previous)
+        finally:
+            if attached:
+                _user32.AttachThreadInput(current_thread, target_thread, False)
+        time.sleep(0.08)
+    _user32.SwitchToThisWindow(previous, True)
+    time.sleep(0.1)
     return _foreground_window() == previous
 
 
