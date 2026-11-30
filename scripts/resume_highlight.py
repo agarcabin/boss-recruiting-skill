@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import re
 
+import resume_archive
+
 
 GROUP_COLORS={'A':'#39FF14','B':'#00FFFF'}
 POSITIVE_COLOR=GROUP_COLORS['A']
@@ -105,7 +107,7 @@ def create(evidence, result):
         position=(original.width+12,16+n*32);label=word+'（无法精确定位）'
         draw.rectangle(draw.textbbox(position,label,font=font),fill=color_for(dict(group=group,negative=negative)))
         draw.text(position,label,fill='#17212B',font=font)
-    target=source.with_name(source.stem+'-marked.png');canvas.save(target)
+    target=source.with_name(resume_archive.marked_stem(source.stem)+'.png');canvas.save(target)
     meta=dict(schema='resume-highlights/v1',source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
               ocr_sha256=hashlib.sha256(data.read_bytes()).hexdigest(),scoring=result,located=located,unlocated=missing)
     target.with_suffix('.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')

@@ -1,6 +1,9 @@
 """Classify archived resume images using recorded review and delivery evidence."""
 import json
+import re
 from pathlib import Path
+
+import hit_summary
 
 
 CATEGORIES = ('已招呼简历', 'AI复盘捞回简历', 'AI复盘过滤简历', '未招呼简历')
@@ -19,6 +22,31 @@ def category(result, send_status):
     return '已招呼简历'
 
 
+_REASON_MARKER = '-原因：'
+
+
+def unsent_reason(decision, result, status):
+    if decision == 'greet':
+        return {
+            'not-sent': '发送未成功',
+            'unknown': '发送结果待核验',
+            'review': '待复核',
+            'skipped': '已跳过发送',
+        }.get(status, '待发送')
+    return hit_summary.reason(decision, result)
+
+
+def image_stem(stem, reason=''):
+    stem = stem.partition(_REASON_MARKER)[0]
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(reason)).strip(' .')[:36].rstrip(' .')
+    return stem + _REASON_MARKER + clean if clean else stem
+
+
+def marked_stem(stem):
+    base, marker, reason = stem.partition(_REASON_MARKER)
+    return base + '-marked' + marker + reason
+
+
 def image_folder(runtime, name):
     if name not in CATEGORIES:
         raise ValueError('resume_archive_category_invalid')
@@ -33,7 +61,10 @@ def reclassify(db, row, runtime):
     if not row['resume_image_path']:
         return
     result = json.loads(row['eligibility_json'] or '{}')
-    target_folder = image_folder(runtime, category(result, row['send_status']))
+    archive_category = category(result, row['send_status'])
+    target_folder = image_folder(runtime, archive_category)
+    reason = (unsent_reason(row['decision'], result, row['send_status'])
+              if archive_category == '未招呼简历' else '')
     base = target_folder.parent.resolve()
     moves = []
     fields = ('resume_image_path', 'resume_marked_image_path')
@@ -44,7 +75,7 @@ def reclassify(db, row, runtime):
         # Older/external archives remain in place; this only handles this date's images.
         if not source.resolve().is_relative_to(base):
             continue
-        target = target_folder / source.name
+        target = target_folder / (image_stem(source.stem, reason) + source.suffix)
         if source.resolve() == target.resolve():
             continue
         moves.append((source, target))

@@ -494,9 +494,12 @@ def record(db, args, payload=None):
     if scores["resume_evidence"]:
         try:
             sent = db.execute('SELECT status FROM candidates WHERE run_id=? AND candidate_hash=?', (args.run,digest)).fetchone()
+            send_status = sent['status'] if sent else 'assessed'
             resume_paths = archive_resume_files(args.output_root,payload["started_at"],str(payload["candidate_name"]).strip(),digest,scores["resume_evidence"],
-                                                resume_archive.category(result, sent['status'] if sent else 'assessed'),
-                                                job_label=profile_short_label(run["profile_path"]))
+                                                resume_archive.category(result, send_status),
+                                                job_label=profile_short_label(run["profile_path"]),
+                                                company=fields['company'],
+                                                reason=resume_archive.unsent_reason(payload['decision'], result, send_status))
             payload["resume_evidence"] = dict(image=resume_paths[0],ocr_text=resume_paths[1],ocr_json=resume_paths[2])
         except (ValueError,OSError) as exc:
             warnings.append('简历归档待补：'+str(exc))
@@ -504,7 +507,7 @@ def record(db, args, payload=None):
             resume_diagnostics.record(db,args.run,payload['candidate_id'],'电子简历归档',exc)
     card_paths=(None,None)
     if rules.get("mode")=="card" or payload.get('worker_stage')=='list':
-        try: card_paths=archive_card_files(args.output_root,payload["started_at"],payload["candidate_name"],digest,payload)
+        try: card_paths=archive_card_files(args.output_root,payload["started_at"],payload["candidate_name"],digest,payload, image_prefix(fields['company'], profile_short_label(run["profile_path"])))
         except (ValueError,OSError) as exc: warnings.append('卡片归档待补：'+str(exc))
     status = "assessed" if payload["decision"] == "greet" else payload["decision"]
     stamp = ledger.iso(ledger.now())
@@ -671,6 +674,11 @@ def archive_stem(candidate_name: str, job_label: str = "") -> str:
     return label + "-" + name if label else name
 
 
+def image_prefix(company: str, job_label: str) -> str:
+    company = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', company).strip(' .')[:30]
+    return '-'.join(part for part in (company, job_label) if part)
+
+
 def copy_atomic(source: Path, target: Path) -> None:
     if target.exists():
         if hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
@@ -694,6 +702,8 @@ def archive_resume_files(
     evidence: dict,
     category: str = '未招呼简历',
     job_label: str = '',
+    company: str = '',
+    reason: str = '',
 ) -> tuple[str, str, str | None]:
     image = Path(str(evidence.get("image", "")))
     ocr_text = Path(str(evidence.get("ocr_text", "")))
@@ -721,7 +731,9 @@ def archive_resume_files(
     image_folder.mkdir(parents=True, exist_ok=True)
     ocr_folder.mkdir(parents=True, exist_ok=True)
     stem = archive_stem(candidate_name, job_label)
-    target_image = image_folder / f"{stem}-{digest[:10]}.png"
+    image_name = '-'.join(part for part in (image_prefix(company, job_label), safe_candidate_name(candidate_name), digest[:10]) if part)
+    image_name = resume_archive.image_stem(image_name, reason if category == '未招呼简历' else '')
+    target_image = image_folder / f"{image_name}.png"
     target_text = ocr_folder / f"{stem}-{digest[:10]}.ocr.txt"
     target_json = ocr_folder / f"{stem}-{digest[:10]}.ocr.json"
     copy_atomic(image, target_image)
@@ -738,6 +750,7 @@ def archive_resume(db, args):
     row = db.execute("SELECT * FROM assessments WHERE run_id=? AND candidate_hash=?", (args.run, digest)).fetchone()
     if not row:
         raise ValueError("assessment_missing")
+    result = json.loads(row['eligibility_json'] or '{}')
     image, text, json_path = archive_resume_files(
         args.output_root,
         row["started_at"],
@@ -748,8 +761,10 @@ def archive_resume(db, args):
             "ocr_text": args.ocr_text,
             "ocr_json": args.ocr_json,
         },
-        resume_archive.category(json.loads(row['eligibility_json'] or '{}'), row['send_status']),
+        resume_archive.category(result, row['send_status']),
         job_label=profile_short_label(run["profile_path"]),
+        company=fields['company'],
+        reason=resume_archive.unsent_reason(row['decision'], result, row['send_status']),
     )
     db.execute("""UPDATE assessments SET resume_image_path=?,resume_ocr_text_path=?,
         resume_ocr_json_path=?,resume_archive_status='saved',resume_archive_note='',
@@ -901,7 +916,7 @@ def attempt_rows(db,run_id,digest):
     rows.extend(dict(row) for row in db.execute('SELECT * FROM message_attempts WHERE run_id=? AND candidate_hash=? ORDER BY message_index',(run_id,digest)))
     return sorted(rows,key=lambda row:(row['created_at'],row['message_index']))
 
-def archive_card_files(root,started_at,name,digest,payload):
+def archive_card_files(root,started_at,name,digest,payload,prefix=""):
     from PIL import Image
     evidence=payload.get("card_evidence") or {}
     image=Path(evidence.get("image","")); uia=Path(evidence.get("uia_json",""))
@@ -918,7 +933,7 @@ def archive_card_files(root,started_at,name,digest,payload):
     stem=re.sub(r'[<>:"/\\|?*\x00-\x1f]',"_",name)[:40]+"-"+digest[:12]
     paths=[]
     for source,suffix in ((image,".png"),(uia,".uia.json")):
-        target=folder/(stem+suffix)
+        target=folder/((prefix + "-" if prefix and suffix == ".png" else "") + stem + suffix)
         if target.exists() and target.read_bytes()!=source.read_bytes(): raise ValueError("card_archive_collision")
         if source.resolve()!=target.resolve(): shutil.copyfile(source,target)
         paths.append(str(target))

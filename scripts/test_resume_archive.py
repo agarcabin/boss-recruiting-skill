@@ -122,10 +122,12 @@ class ResumeArchiveTests(unittest.TestCase):
 
     def test_unknown_failed_and_pending_delivery_remain_unsent(self):
         self.archive(self.reviewed('仓管 销售', True))
-        for status in ('unknown', 'not-sent', 'pending'):
+        for status, reason in (('unknown', '发送结果待核验'), ('not-sent', '发送未成功'), ('pending', '待发送')):
             self.sync(status)
-            self.assertEqual(Path(self.row()['resume_image_path']).parent.name, '未招呼简历')
-            self.assertTrue(self.image.exists())
+            path = Path(self.row()['resume_image_path'])
+            self.assertEqual(path.parent.name, '未招呼简历')
+            self.assertTrue(path.is_file())
+            self.assertTrue(path.stem.endswith('-原因：' + reason))
         self.sync('sent')  # Manual confirmation can later promote the same evidence.
         self.assertEqual(Path(self.row()['resume_image_path']).parent.name, 'AI复盘捞回简历')
 
@@ -171,19 +173,19 @@ class ResumeArchiveTests(unittest.TestCase):
     def test_archive_filename_uses_short_job_label(self):
         image, text, data = candidate_log.archive_resume_files(
             self.root, self.stamp, 'Sample', 'candidate', self.evidence,
-            '未招呼简历', job_label='温州美硕电气')
-        self.assertEqual(Path(image).name, '温州美硕电气-Sample-candidate.png')
-        self.assertEqual(Path(text).name, '温州美硕电气-Sample-candidate.ocr.txt')
-        self.assertEqual(Path(data).name, '温州美硕电气-Sample-candidate.ocr.json')
+            '未招呼简历', company='温州美硕电气', job_label='测试工', reason='地点不符')
+        self.assertEqual(Path(image).name, '温州美硕电气-测试工-Sample-candidate-原因：地点不符.png')
+        self.assertEqual(Path(text).name, '测试工-Sample-candidate.ocr.txt')
+        self.assertEqual(Path(data).name, '测试工-Sample-candidate.ocr.json')
 
     def test_profile_short_label_uses_job_file_name(self):
         configs = self.root / '自动招呼' / '02 招呼配置'
         folder = configs / '01 温州美硕电气'
         folder.mkdir(parents=True)
-        profile = folder / '装配工（电子厂普工）.md'
-        profile.write_text('---\nschema: boss-greeting-profile/v1\ncompany: 温州美硕电气\nposition: 装配工\n---\n', encoding='utf-8')
+        profile = folder / 'ExampleEntity58（电子厂普工）.md'
+        profile.write_text('---\nschema: boss-greeting-profile/v1\ncompany: 温州美硕电气\nposition: ExampleEntity58\n---\n', encoding='utf-8')
         with patch('report_paths.workspace_paths.configs_dir', return_value=configs):
-            self.assertEqual(report_paths.profile_short_label(profile), '装配工（电子厂普工）')
+            self.assertEqual(report_paths.profile_short_label(profile), 'ExampleEntity58（电子厂普工）')
         self.assertEqual(report_paths.profile_short_label(self.profile), 'Role')
 
     def test_collision_preserves_all_images_and_recorded_paths(self):
