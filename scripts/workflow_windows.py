@@ -22,22 +22,27 @@ def resume_full_text(data, ocr_text=''):
     return '\n'.join(dict.fromkeys(part.strip() for part in parts if isinstance(part,str) and part.strip()))
 
 
-def require_manual_scroll_without_focus():
-    if focus_guard.foreground_is_bound():
-        return
-    focus_trace.checkpoint("manual_scroll_required")
-    raise capture_control.CaptureInterrupted(
-        "候选人列表已到当前可见区域末尾；为避免抢焦点，请手动向下滚动 BOSS 列表后回复继续。",
-        normal=True,
-    )
-
-
 class WindowsAdapter:
     def __init__(self,db,run,root,hwnd=None,allow_ocr=True):
         self.db,self.run,self.root,self.hwnd=db,run,Path(root),hwnd
         self.processed=[]
         self.allow_ocr=allow_ocr;self.observations={};self.detail_open=False
         self.folder=workflow_dir(run)
+
+    def invoke_preserving_foreground(self, target, action="Invoke"):
+        previous = focus_guard.foreground_window()
+        if previous == self.hwnd:
+            return self.invoke(target, action)
+        try:
+            return self.invoke(target, action)
+        finally:
+            if previous and not focus_guard.restore_foreground(previous):
+                focus_trace.checkpoint("foreground_restore_failed", previous=previous)
+                raise capture_control.CaptureInterrupted(
+                    "后台操作结束后无法恢复原前台窗口，已暂停；请返回原应用后回复继续。",
+                    normal=True,
+                )
+            focus_trace.checkpoint("foreground_restored", previous=previous)
 
     def operation_timeout(self,default):
         deadline=getattr(self,'operation_deadline',None)
@@ -205,15 +210,14 @@ class WindowsAdapter:
                     visible=[card for card in candidates if card.get('fully_visible',True)]
                     candidate=card_layout.choose(visible or candidates,processed)
                     if candidate and not candidate.get('fully_visible',True):
-                        require_manual_scroll_without_focus()
                         if result.get('scroll_target'):
                             focus_trace.checkpoint("scroll_visible_candidate")
-                            self.invoke(result['scroll_target'],'Scroll')
+                            self.invoke_preserving_foreground(result['scroll_target'],'Scroll')
                             focus_trace.checkpoint("scroll_visible_candidate_done")
                             time.sleep(.5)
                             continue
                         focus_trace.checkpoint("reveal_fallback")
-                        self.invoke(candidate['card_target'],'Reveal')
+                        self.invoke_preserving_foreground(candidate['card_target'],'Reveal')
                         focus_trace.checkpoint("reveal_fallback_done")
                         time.sleep(.5)
                         continue
@@ -228,9 +232,8 @@ class WindowsAdapter:
                         focus_trace.checkpoint("candidate_chosen",candidate=candidate.get('candidate_name'))
                         return candidate
             if result.get('scroll_target'):
-                require_manual_scroll_without_focus()
                 focus_trace.checkpoint("scroll_list_start")
-                self.invoke(result['scroll_target'],'Scroll')
+                self.invoke_preserving_foreground(result['scroll_target'],'Scroll')
                 focus_trace.checkpoint("scroll_list_done")
                 time.sleep(.5)
             elif attempt<2:
@@ -241,6 +244,7 @@ class WindowsAdapter:
     def filter_state(self):
         return self.query('FilterState')
 
+    @focus_trace.traced("open")
     def open(self,candidate,mode):
         self.hwnd=candidate.get('hwnd',self.hwnd)
         if mode in ('resume','worker_resume'):
@@ -339,6 +343,7 @@ class WindowsAdapter:
         label=(found.get('match') or {}).get('label')
         return dict(already_contacted=found.get('state')=='found' and label in ('继续沟通','继续打招呼'),label=label)
 
+    @focus_trace.traced("read")
     def read(self,candidate,mode):
         if mode=='card':
             observation,path,image=self.observations[candidate['candidate_id']]
@@ -441,6 +446,7 @@ class WindowsAdapter:
             self.invoke(candidate['open_target']);self.detail_open=True
         return ui_features.favorite(self.db,self.run,candidate['candidate_id'],self.hwnd)
 
+    @focus_trace.traced("close")
     def close(self):
         self.detail_open=bool(self.query('ResumePresence').get('document_target'))
         if not self.detail_open:return
@@ -468,6 +474,7 @@ class WindowsAdapter:
             result=self.ps('capture-card.ps1','-WindowHandle',str(self.hwnd),'-CandidateName',candidate['candidate_name'],'-CardRuntime',candidate['card_runtime'],'-OutputDirectory',str(folder),'-NoImage')
         return dict(card=result['card'],raw_text=result['card'].get('readable_text',result.get('raw_text','')),worker_stage='list',card_evidence=dict(uia_json=str(folder/'card.uia.json')))
 
+    @focus_trace.traced("next")
     def next(self,candidate,mode):
         if mode=='worker_resume':self.detail_open=bool(self.query('ResumePresence').get('document_target'))
         if mode=='worker_resume' and self.detail_open:

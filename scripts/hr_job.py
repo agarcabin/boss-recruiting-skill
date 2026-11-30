@@ -19,6 +19,8 @@ SETTING_ALIASES = {
     '连续招呼五次后额外休息': SETTINGS[1],
     '同事几天以上可打招呼（填 0 为不判断同事）': SETTINGS[2],
     '同事几天以上可打招呼（填0为不判断同事）': SETTINGS[2],
+    '沟通率筛选': '沟通Boss门槛',
+    '沟通率未知处理': '沟通Boss未知处理',
 }
 OVERALL_REVIEW = '减分至合格线后AI整体复盘'
 PASS_REVIEW = '过及格线就进行AI整体复盘'
@@ -187,8 +189,10 @@ def parse(text):
     config['preferred_location_filter_enabled'] = settings[LOCATION_FILTER] == '开'
     config['intent_filter_enabled'] = settings[INTENT_FILTER] != '关'
     config['intent_preferences'] = words(settings[INTENT_FILTER]) if config['intent_filter_enabled'] else []
-    if config['intent_filter_enabled'] and any(value not in ('较强', '强') for value in config['intent_preferences']):
-        raise ConfigError('求职意愿筛选只支持“较强”和“强”')
+    if config['intent_filter_enabled'] and any(
+            value not in ('一般', '较强', '强', '很强')
+            for value in config['intent_preferences']):
+        raise ConfigError('求职意愿筛选只支持“一般”“较强”“强”和“很强”')
     if settings[ANALYZER_ABSENT_POLICY] not in ('符合', '放弃'):
         raise ConfigError('无牛人分析器处理请填写“符合”或“放弃”')
     config['analyzer_absent_policy'] = 'pass' if settings[ANALYZER_ABSENT_POLICY] == '符合' else 'skip'

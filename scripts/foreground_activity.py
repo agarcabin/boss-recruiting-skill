@@ -32,10 +32,6 @@ def requirement(command):
     args=[str(arg).lower() for arg in command]
     if names & {'move-click.ps1','idle_mouse.py'}:
         return '正在进行鼠标操作'
-    if 'resume_capture.ps1' in names:
-        return '正在采集简历截图'
-    if 'capture-card.ps1' in names and '-noimage' not in args:
-        return '正在采集名片截图'
     if 'guarded-uia-action.ps1' in names and '-action' in args:
         index=args.index('-action')+1
         if index<len(args) and args[index] in ('key','sendtext'):
