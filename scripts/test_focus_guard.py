@@ -1,13 +1,36 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import capture_control
 import focus_guard
 import foreground_activity
+import workflow_runner
 import workflow_windows
 
 
 class FocusGuardTests(unittest.TestCase):
+    def test_resume_scroll_defers_until_composition_closes(self):
+        with patch.object(focus_guard, "composition_visible", side_effect=(True, False)):
+            with self.assertRaises(focus_guard.ResumeScrollDeferred):
+                focus_guard.require_resume_scroll_ready()
+            focus_guard.require_resume_scroll_ready()
+
+    def test_resume_retry_waits_for_a_fresh_quiet_interval(self):
+        runner = workflow_runner.Runner.__new__(workflow_runner.Runner)
+        runner.data = {"resume_ime_pending": True, "scheduler_state": focus_guard.RESUME_IME_WAIT,
+                       "phase_started_elapsed": 60, "candidate": {"candidate_id": "same"}}
+        runner.resume_ime_quiet_since = None
+        runner.status = lambda state: {"state": state}
+        runner.save = Mock()
+        visibility = (True, False, False, True, False, False)
+        with patch.object(focus_guard, "composition_visible", side_effect=visibility), \
+                patch.object(workflow_runner.time, "monotonic", side_effect=(10, 10.2, 12, 12.5)):
+            for _ in range(5):
+                self.assertEqual(runner.wait_for_resume_ime()["state"], focus_guard.RESUME_IME_WAIT)
+            self.assertIsNone(runner.wait_for_resume_ime())
+        self.assertEqual(runner.data, {"candidate": {"candidate_id": "same"}})
+        runner.save.assert_called_once_with()
+
     def test_foreground_is_bound_only_for_bound_window(self):
         with patch.object(focus_guard, "_bound_window", return_value=200), \
                 patch.object(focus_guard, "_foreground_window", return_value=200):

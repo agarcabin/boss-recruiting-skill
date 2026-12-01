@@ -12,6 +12,7 @@ if(!('BossUiaDpi' -as [type])){
 . (Join-Path $PSScriptRoot 'boss-browser-binding.ps1')
 . (Join-Path $PSScriptRoot 'coworker-tab-selection.ps1')
 . (Join-Path $PSScriptRoot 'filter-control.ps1')
+. (Join-Path $PSScriptRoot 'native-json.ps1')
 
 if(!$WindowHandle){
  $null=Get-BossBrowserRoot
@@ -184,13 +185,30 @@ if($Action -eq 'CardOpen'){
  if($hits.Count -eq 1){@{state='found';match=$hits[0]}|ConvertTo-Json -Depth 6 -Compress}else{@{state='unavailable';count=$hits.Count}|ConvertTo-Json -Compress}
  exit
 }
+function Find-NextListRevealTarget($scope,$url,$cardCondition){
+ $viewport=$scope.Current.BoundingRectangle
+ if($viewport.Width -le 0 -or $viewport.Height -le 0){return $null}
+ $nearest=$null;$nearestTop=[double]::PositiveInfinity;$nearestLeft=[double]::PositiveInfinity
+ foreach($card in $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cardCondition)){
+  if(!$card.Current.IsOffscreen){continue}
+  $rect=$card.Current.BoundingRectangle
+  if($rect.Height -le 0 -or $rect.Width -le 0 -or $rect.Top -lt $viewport.Bottom -or $rect.Left -ge $viewport.Right -or $rect.Right -le $viewport.Left){continue}
+  if($rect.Top -gt $nearestTop -or ($rect.Top -eq $nearestTop -and $rect.Left -ge $nearestLeft)){continue}
+  $scrollItem=$null
+  if($card.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref]$scrollItem)){
+   $nearest=$card;$nearestTop=$rect.Top;$nearestLeft=$rect.Left
+  }
+ }
+ if($nearest){return (Target $nearest $url)}
+ return $null
+}
 if($Action -eq 'Select'){
  $skip=@();if($SkipFile -and (Test-Path -LiteralPath $SkipFile)){$skip=@(Get-Content -LiteralPath $SkipFile -Raw|ConvertFrom-Json)}
  $skip=@($skip|Where-Object {$_ -is [string]})
- $seen=[Collections.Generic.HashSet[string]]::new();$cards=@();$ordered=@();$scroll=@()
+ $seen=[Collections.Generic.HashSet[string]]::new();$cards=@();$ordered=@();$scrollScope=$null
+ $cc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty,'card-item')
  foreach($doc in $docs){
   if($doc.url -like '*c-resume*'){continue}
-  $cc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty,'card-item')
   foreach($card in $doc.element.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cc)){
    if($card.Current.IsOffscreen){continue}
    if($card.Current.Name -match '当前职位可升级曝光效果|您的职位更新未满24小时|去升级|热搜牛人推荐|广告牛人推荐|广告.*牛人推荐|广告推荐|查看更多'){continue}
@@ -199,7 +217,7 @@ if($Action -eq 'Select'){
     $sp=$null
     if($ancestor.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern,[ref]$sp) -and $sp.Current.VerticallyScrollable){
      $scrollPercent=$sp.Current.VerticalScrollPercent
-     if($scrollPercent -lt 100){$scroll+=,(Target $ancestor $doc.url)}
+     if($scrollPercent -lt 100 -and !$scrollScope){$scrollScope=@{element=$ancestor;url=$doc.url}}
      break
     }
     $ancestor=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($ancestor)
@@ -243,11 +261,24 @@ if($Action -eq 'Select'){
    }
   }
  }
- if($cards.Count){$cards=@($cards|Sort-Object @{Expression={[math]::Round($_.bounds.y/18)}},@{Expression={$_.bounds.x}});@{state='candidate';candidate=$cards[0];candidates=$cards;scroll_target=$(if($scroll.Count){$scroll[0]}else{$null});ordered_runtime_ids=$ordered;resume_open=(@($docs|Where-Object {$_.url -like '*c-resume*'}).Count -gt 0)}|ConvertTo-Json -Depth 7 -Compress}
- else{
-  foreach($doc in $docs){$p=$null;if($doc.element.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern,[ref]$p) -and $p.Current.VerticallyScrollable -and $p.Current.VerticalScrollPercent -lt 100){$scroll+=,(Target $doc.element $doc.url)}}
-  @{state='no_visible_candidate';scroll_target=$(if($scroll.Count){$scroll[0]}else{$null})}|ConvertTo-Json -Depth 6 -Compress
+ if(!$cards.Count -and !$scrollScope){
+  foreach($doc in $docs){
+   if($doc.url -like '*c-resume*'){continue}
+   $pattern=$null
+   if($doc.element.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern,[ref]$pattern) -and $pattern.Current.VerticallyScrollable -and $pattern.Current.VerticalScrollPercent -lt 100){$scrollScope=$doc;break}
+  }
  }
+ $result=@{state='no_visible_candidate';scroll_target=$null;reveal_target=$null}
+ if($scrollScope){
+  $result.scroll_target=Target $scrollScope.element $scrollScope.url
+  $result.reveal_target=Find-NextListRevealTarget $scrollScope.element $scrollScope.url $cc
+ }
+ if($cards.Count){
+  $cards=@($cards|Sort-Object @{Expression={[math]::Round($_.bounds.y/18)}},@{Expression={$_.bounds.x}})
+  $result.state='candidate';$result.candidate=$cards[0];$result.candidates=$cards
+  $result.ordered_runtime_ids=$ordered;$result.resume_open=(@($docs|Where-Object {$_.url -like '*c-resume*'}).Count -gt 0)
+ }
+ $result|ConvertTo-Json -Depth 7 -Compress
  exit
 }
 if($Action -eq 'ResumePresence'){
@@ -308,8 +339,10 @@ if($Action -in @('Resume','ResumeFull')){
    }
    $scroller=$scrollers[0];$sp=$null;[void]$scroller.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern,[ref]$sp)
    $original=$sp.Current.VerticalScrollPercent
+   $restoreScroll=$true
    try{
     Assert-BossBrowserTarget $scroller $WindowHandle
+    Assert-ResumeScrollReady
     $sp.SetScrollPercent(-1,0)
     for($page=0;$page -lt 40;$page++){
      Start-Sleep -Milliseconds 100
@@ -318,9 +351,19 @@ if($Action -in @('Resume','ResumeFull')){
      foreach($node in $doc.element.FindAll([System.Windows.Automation.TreeScope]::Descendants,$tc)){if(!$node.Current.IsOffscreen -and $node.Current.Name){[void]$collected.Add($node.Current.Name)}}
      if($sp.Current.VerticalScrollPercent -ge 99.9){$complete=$true;break}
      Assert-BossBrowserTarget $scroller $WindowHandle
+     Assert-ResumeScrollReady
      $sp.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount,[System.Windows.Automation.ScrollAmount]::LargeIncrement)
     }
-   }finally{Assert-BossBrowserTarget $scroller $WindowHandle;$sp.SetScrollPercent(-1,$original)}
+   }catch{
+    if ($_.Exception.Message -eq 'resume_scroll_ime_wait') {$restoreScroll=$false}
+    throw
+   }finally{
+    if ($restoreScroll) {
+     Assert-BossBrowserTarget $scroller $WindowHandle
+     Assert-ResumeScrollReady
+     $sp.SetScrollPercent(-1,$original)
+    }
+   }
   }
   if($collected.Count){$resumeText=@($collected) -join "`n"}
  }

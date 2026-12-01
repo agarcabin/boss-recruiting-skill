@@ -361,7 +361,9 @@ def snapshot(db: sqlite3.Connection, run_id: str, output_root=None) -> dict:
     stage_overdue=(state in ('running','draining') and isinstance(phase_started,(int,float))
                    and elapsed-phase_started>60 and not workflow_payload.get('handoff_kind')
                    and not workflow_payload.get('foreground_required')
-                   and workflow_payload.get('scheduler_state') not in ('short_view_wait','notice_wait','rate_limited','needs_page','needs_attention'))
+                   and workflow_payload.get('scheduler_state') not in ('short_view_wait','notice_wait','rate_limited','needs_page','needs_attention','resume_scroll_ime_wait'))
+    if workflow_payload.get('scheduler_state')=='resume_scroll_ime_wait':
+        step='等待输入法组字结束'
     if stage_overdue:step='单一环节超过60秒，正在等待排查 · '+step
     import foreground_activity
     foreground_label=foreground_activity.current(db,run_id) if state in ('running','draining') else None

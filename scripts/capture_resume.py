@@ -10,6 +10,7 @@ from pathlib import Path
 import ledger
 import candidate_checks
 import capture_control
+import focus_guard
 import powershell_host
 import run_safety
 from windows_process import hidden_options,decode_output
@@ -59,7 +60,19 @@ def _capture(db, run_id, candidate_id, hwnd, output_dir, execute=None):
         check_candidate(db, run_id, candidate_id, generation)
         return payload
 
-    result = stage(host_command)
+    try:
+        result = stage(host_command)
+    except subprocess.CalledProcessError as exc:
+        error=decode_output(exc.stderr or exc.stdout or b'')
+        if focus_guard.RESUME_IME_WAIT in error:
+            try:
+                for partial in output_dir.glob("resume-page-*.png"):
+                    partial.unlink(missing_ok=True)
+                output_dir.rmdir()
+            except OSError:
+                pass
+            raise focus_guard.ResumeScrollDeferred() from exc
+        raise
     if result.get('state') != 'captured' or result.get('bottomConfirmed') is not True:
         raise ValueError('capture_not_complete_no_ocr')
     image = Path(result.get('longImage', '')).resolve()

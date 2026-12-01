@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 import ledger
+import focus_guard
 
 
 def snapshot(db, run_id):
@@ -19,7 +20,7 @@ def snapshot(db, run_id):
                   run_id=run_id, phase=row['phase'], visits=data.get('visits', 0),
                   candidate_name=(data.get('candidate') or {}).get('candidate_name'),
                   error=data.get('error'),notice_wait=data.get('notice_wait'))
-    if control != 'running':
+    if control != 'running' or result['state'] == focus_guard.RESUME_IME_WAIT:
         return result
     elapsed = ledger.active_elapsed_seconds(db, run_id)
     phase_started = float(data.get('phase_started_elapsed') or 0)

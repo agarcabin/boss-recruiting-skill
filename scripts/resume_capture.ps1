@@ -274,6 +274,7 @@ function Set-ResumeScrollPercent([double]$Percent) {
     if (!$context.scrollable) { return $context }
     Invoke-CaptureGuard {
         Assert-BossBrowserTarget $context.wrapper $WindowHandle
+        Assert-ResumeScrollReady $SafetyPythonPath
         $context.pattern.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll,$Percent)
     }
     Start-Sleep -Milliseconds 650

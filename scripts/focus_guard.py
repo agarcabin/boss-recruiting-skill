@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import sys
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -12,6 +13,8 @@ from pathlib import Path
 DEFAULT_QUIET_SECONDS = 3.0
 DEFAULT_TIMEOUT_SECONDS = 20.0
 ENABLED = True
+RESUME_IME_WAIT = "resume_scroll_ime_wait"
+RESUME_IME_QUIET_SECONDS = 0.45
 COMPOSITION_CLASS_HINTS = (
     "composition",
     "msctfime",
@@ -28,6 +31,11 @@ COMPOSITION_TITLE_HINTS = ("candidate", "候选")
 
 class UserTyping(RuntimeError):
     pass
+
+
+class ResumeScrollDeferred(RuntimeError):
+    def __init__(self):
+        super().__init__(RESUME_IME_WAIT)
 
 
 if os.name == "nt":
@@ -149,6 +157,20 @@ def _composition_visible() -> bool:
     return found
 
 
+def composition_visible() -> bool:
+    return _composition_visible()
+
+
+def require_resume_scroll_ready():
+    if composition_visible():
+        raise ResumeScrollDeferred()
+
+
+def raise_if_resume_scroll_deferred(message):
+    if RESUME_IME_WAIT in message:
+        raise ResumeScrollDeferred()
+
+
 def wait_for_safe(
     *,
     quiet_seconds: float | None = None,
@@ -190,3 +212,9 @@ def requires_guard(command) -> bool:
     index = args.index("-action") + 1
     action = args[index] if index < len(args) else ""
     return action in {"invoke", "scroll", "reveal"}
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--resume-scroll-state"]:
+        raise SystemExit("expected --resume-scroll-state")
+    print(json.dumps({"state": RESUME_IME_WAIT if composition_visible() else "ready"}))

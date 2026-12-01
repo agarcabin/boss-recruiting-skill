@@ -4,6 +4,7 @@ import hashlib,json,os,subprocess,time,uuid
 import ledger,powershell_host,safe_action,ui_features,capture_resume,card_observation,fast_assessment,recruiting_rules,focus_trace
 from windows_process import hidden_options
 from workflow_paths import workflow_dir
+import focus_guard
 
 
 def uia_backend():
@@ -47,14 +48,18 @@ class WindowsAdapter:
         if done.returncode and name=='workflow-uia.ps1' and 'boss_document_unavailable' in done.stderr:
             self.operation_sleep(.2)
             done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8-sig',errors='replace',timeout=self.operation_timeout(15),**hidden_options())
-        if done.returncode:raise RuntimeError(done.stderr[-1800:])
+        if done.returncode:
+            focus_guard.raise_if_resume_scroll_deferred(done.stderr)
+            raise RuntimeError(done.stderr[-1800:])
         return json.loads(done.stdout)
 
     def uia3(self,*args,timeout=20):
         command=[str(uia3_runtime()),str(Path(__file__).with_name('uia3_engine.py')),*[str(value) for value in args]]
         done=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='replace',
                             timeout=self.operation_timeout(timeout),**hidden_options())
-        if done.returncode:raise RuntimeError(done.stderr[-1800:])
+        if done.returncode:
+            focus_guard.raise_if_resume_scroll_deferred(done.stderr)
+            raise RuntimeError(done.stderr[-1800:])
         return json.loads(done.stdout)
 
     def query(self,action,candidate=None,processed=None):
@@ -206,15 +211,9 @@ class WindowsAdapter:
                     visible=[card for card in candidates if card.get('fully_visible',True)]
                     candidate=card_layout.choose(visible or candidates,processed)
                     if candidate and not candidate.get('fully_visible',True):
-                        if result.get('scroll_target'):
-                            focus_trace.checkpoint("scroll_visible_candidate")
-                            self.invoke(result['scroll_target'],'Scroll')
-                            focus_trace.checkpoint("scroll_visible_candidate_done")
-                            time.sleep(.5)
-                            continue
-                        focus_trace.checkpoint("reveal_fallback")
+                        focus_trace.checkpoint("reveal_candidate_start")
                         self.invoke(candidate['card_target'],'Reveal')
-                        focus_trace.checkpoint("reveal_fallback_done")
+                        focus_trace.checkpoint("reveal_candidate_done")
                         time.sleep(.5)
                         continue
                     if candidate:
@@ -227,10 +226,10 @@ class WindowsAdapter:
                         self.hwnd=candidate['hwnd']
                         focus_trace.checkpoint("candidate_chosen",candidate=candidate.get('candidate_name'))
                         return candidate
-            if result.get('scroll_target'):
-                focus_trace.checkpoint("scroll_list_start")
-                self.invoke(result['scroll_target'],'Scroll')
-                focus_trace.checkpoint("scroll_list_done")
+            if result.get('reveal_target'):
+                focus_trace.checkpoint("reveal_list_start")
+                self.invoke(result['reveal_target'],'Reveal')
+                focus_trace.checkpoint("reveal_list_done")
                 time.sleep(.5)
             elif attempt<2:
                 time.sleep(.5)
@@ -355,6 +354,8 @@ class WindowsAdapter:
         for attempt in range(2):
             try:
                 data=self.query('ResumeFull' if rules.get('list_prefilter') or mode=='worker_resume' or recruiting_rules.is_domain(rules) else 'Resume');break
+            except focus_guard.ResumeScrollDeferred:
+                raise
             except (RuntimeError,subprocess.TimeoutExpired) as exc:
                 # Origin/binding failures require rebind, never classify as a bad resume.
                 if any(code in str(exc) for code in ('codex_iab','external_browser','target_outside','boss_document_unavailable')):raise

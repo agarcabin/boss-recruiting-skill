@@ -593,6 +593,29 @@ def focus_inside_document(session, document_url):
 
 # ---------------------------------------------------------------- query actions
 
+def next_list_reveal_target(session, scroller, url):
+    """Find the nearest accessible card completely below the list viewport."""
+    viewport = bounds(scroller)
+    if viewport["width"] <= 0 or viewport["height"] <= 0:
+        return None
+    bottom = viewport["y"] + viewport["height"]
+    right = viewport["x"] + viewport["width"]
+    nearest = None
+    nearest_position = (float("inf"), float("inf"))
+    for card in session.by_class(scroller, "card-item"):
+        if not is_offscreen(card):
+            continue
+        rect = bounds(card)
+        if (rect["height"] <= 0 or rect["width"] <= 0 or rect["y"] < bottom
+                or rect["x"] >= right or rect["x"] + rect["width"] <= viewport["x"]):
+            continue
+        position = (rect["y"], rect["x"])
+        if position < nearest_position and scroll_item_pattern(card) is not None:
+            nearest = card
+            nearest_position = position
+    return session.target(nearest, url) if nearest is not None else None
+
+
 def cmd_select(session, card_runtime=None, skip_file=None):
     skip = []
     if skip_file and Path(skip_file).exists():
@@ -604,8 +627,9 @@ def cmd_select(session, card_runtime=None, skip_file=None):
     seen = set()
     cards = []
     ordered = []
-    scroll = []
-    for doc in session.documents():
+    scroll_scope = None
+    documents = session.documents()
+    for doc in documents:
         if "c-resume" in doc["url"]:
             continue
         for card in session.by_class(doc["element"], "card-item"):
@@ -624,8 +648,8 @@ def cmd_select(session, card_runtime=None, skip_file=None):
                     try:
                         if found.CurrentVerticallyScrollable:
                             scroll_percent = found.CurrentVerticalScrollPercent
-                            if scroll_percent < 100:
-                                scroll.append(session.target(ancestor, doc["url"]))
+                            if scroll_percent < 100 and scroll_scope is None:
+                                scroll_scope = (ancestor, doc["url"])
                             break
                     except Exception:
                         pass
@@ -733,25 +757,33 @@ def cmd_select(session, card_runtime=None, skip_file=None):
                     "bounds": rect,
                     "fully_visible": visible_width > 0 and visible_height > 0,
                 })
+    if not cards and scroll_scope is None:
+        for doc in documents:
+            if "c-resume" in doc["url"]:
+                continue
+            found = scroll_pattern(doc["element"])
+            if found is not None:
+                try:
+                    if found.CurrentVerticallyScrollable and found.CurrentVerticalScrollPercent < 100:
+                        scroll_scope = (doc["element"], doc["url"])
+                        break
+                except Exception:
+                    pass
+    navigation = {
+        "scroll_target": session.target(*scroll_scope) if scroll_scope else None,
+        "reveal_target": next_list_reveal_target(session, *scroll_scope) if scroll_scope else None,
+    }
     if cards:
         cards.sort(key=lambda item: (round(item["bounds"]["y"] / 18), item["bounds"]["x"]))
         return {
             "state": "candidate",
             "candidate": cards[0],
             "candidates": cards,
-            "scroll_target": scroll[0] if scroll else None,
             "ordered_runtime_ids": ordered,
-            "resume_open": any("c-resume" in doc["url"] for doc in session.documents()),
+            "resume_open": any("c-resume" in doc["url"] for doc in documents),
+            **navigation,
         }
-    for doc in session.documents():
-        found = scroll_pattern(doc["element"])
-        if found is not None:
-            try:
-                if found.CurrentVerticallyScrollable and found.CurrentVerticalScrollPercent < 100:
-                    scroll.append(session.target(doc["element"], doc["url"]))
-            except Exception:
-                pass
-    return {"state": "no_visible_candidate", "scroll_target": scroll[0] if scroll else None}
+    return {"state": "no_visible_candidate", **navigation}
 
 
 def invoker(session, node):
@@ -817,6 +849,8 @@ def cmd_resume_presence(session):
 
 
 def cmd_resume(session, full=False):
+    import focus_guard
+
     parts = []
     seen = set()
     for doc in session.documents():
@@ -893,7 +927,9 @@ def cmd_resume(session, full=False):
                 original = found.CurrentVerticalScrollPercent
             except Exception:
                 original = 0
+            deferred = False
             try:
+                focus_guard.require_resume_scroll_ready()
                 found.SetScrollPercent(-1, 0)
                 for _ in range(40):
                     time.sleep(0.1)
@@ -910,15 +946,21 @@ def cmd_resume(session, full=False):
                             break
                     except Exception:
                         break
+                    focus_guard.require_resume_scroll_ready()
                     try:
                         found.Scroll(SCROLL_NO_AMOUNT, SCROLL_LARGE_INCREMENT)
                     except Exception:
                         break
+            except focus_guard.ResumeScrollDeferred:
+                deferred = True
+                raise
             finally:
-                try:
-                    found.SetScrollPercent(-1, original)
-                except Exception:
-                    pass
+                if not deferred:
+                    focus_guard.require_resume_scroll_ready()
+                    try:
+                        found.SetScrollPercent(-1, original)
+                    except Exception:
+                        pass
         if collected:
             resume_text = "\n".join(sorted(collected))
     overview_parts = []

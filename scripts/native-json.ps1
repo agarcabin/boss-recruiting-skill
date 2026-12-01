@@ -20,3 +20,20 @@ function Invoke-NativeJson([string]$Executable,[string[]]$Arguments,[int]$Timeou
         return $out
     } finally {$proc.Dispose()}
 }
+
+function Assert-ResumeScrollReady([string]$Executable='') {
+    if (!$Executable) {
+        $bundled=Join-Path $PSScriptRoot '../runtime/win-x64/python/python.exe'
+        $Executable=if (Test-Path -LiteralPath $bundled) {[IO.Path]::GetFullPath($bundled)} else {'python'}
+    }
+    $arguments=@((Join-Path $PSScriptRoot 'focus_guard.py'),'--resume-scroll-state')
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $json=Invoke-NativeJson $Executable $arguments 5000
+    } else {
+        $json=& $Executable @arguments
+        if ($LASTEXITCODE -ne 0) {throw 'resume_scroll_ime_probe_failed'}
+    }
+    $state=($json|ConvertFrom-Json).state
+    if ($state -eq 'resume_scroll_ime_wait') {throw $state}
+    if ($state -ne 'ready') {throw 'resume_scroll_ime_probe_failed'}
+}

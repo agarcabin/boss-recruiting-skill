@@ -8,12 +8,13 @@ import ledger,candidate_log,candidate_checks,coworker_progress,recruiting_rules
 import fast_assessment,report_batch,run_safety
 import capture_control
 import foreground_lock
+import focus_guard
 import ui_features,short_view_wait,greeting_rate
 from workflow_paths import workflow_dir
 
 
 AI_HANDOFFS={'assessment','misjudgment_review','summary','followups','overall_review'}
-WAIT_STATES={'paused','login_required','needs_page','rate_limited','short_view_wait','notice_wait'}
+WAIT_STATES={'paused','login_required','needs_page','rate_limited','short_view_wait','notice_wait',focus_guard.RESUME_IME_WAIT}
 
 
 def phase_activity(phase,data):
@@ -57,6 +58,7 @@ class Runner:
         self.phase=row['phase'] if row else 'select'
         self.data=json.loads(row['payload']) if row else dict(processed=[],visits=0)
         self._saved=(row['phase'],row['payload']) if row else None
+        self.resume_ime_quiet_since=None
         self.folder=workflow_dir(run_id)
         self.save()
 
@@ -144,10 +146,32 @@ class Runner:
         checked=self.data.get('coworker') if recruiting_rules.worker_v2(recruiting_rules.run_rules(ledger.run_row(self.db,self.run))) else None
         self.record_payload(dict(facts,decision=decision,overall_score=score,electronic_resume_enabled=False,hard_requirements=False,pros=reason,cons='同事已检查' if checked else '同事记录未检查',coworker_progress=checked))
 
+    def wait_for_resume_ime(self):
+        if focus_guard.composition_visible():
+            self.resume_ime_quiet_since=None
+            return self.status(focus_guard.RESUME_IME_WAIT)
+        now=time.monotonic()
+        if self.resume_ime_quiet_since is None:
+            self.resume_ime_quiet_since=now
+        if now-self.resume_ime_quiet_since<focus_guard.RESUME_IME_QUIET_SECONDS:
+            return self.status(focus_guard.RESUME_IME_WAIT)
+        self.resume_ime_quiet_since=None
+        self.data.pop('resume_ime_pending',None)
+        self.data.pop('scheduler_state',None)
+        self.data.pop('phase_started_elapsed',None)
+        self.save()
+        return None
+
     def step(self):
         # Pause/end lives in this scheduler, not in duplicate per-action guards.
         state=ledger.control_state(self.db,self.run)
-        if state!='running':return self.status(state)
+        if state!='running':
+            self.resume_ime_quiet_since=None
+            return self.status(state)
+        if self.data.get('resume_ime_pending'):
+            waiting=self.wait_for_resume_ime()
+            if waiting:
+                return waiting
         run=ledger.run_row(self.db,self.run);mode=run['evaluation_mode']
         candidate=self.data.get('candidate',{});cid=candidate.get('candidate_id')
         phase=self.phase
@@ -566,6 +590,10 @@ class Runner:
                     if ledger.control_state(self.db,self.run)=='running':
                         self.data.pop('error',None)
                         self.data.pop('foreground_required',None)
+                except focus_guard.ResumeScrollDeferred:
+                    self.resume_ime_quiet_since=None
+                    self.data['resume_ime_pending']=True
+                    result=self.status(focus_guard.RESUME_IME_WAIT)
                 except capture_control.CaptureInterrupted as exc:
                     self.data['error']=str(exc)
                     self.data['foreground_required']=exc.foreground_required
