@@ -312,6 +312,15 @@ def _control_state(db: sqlite3.Connection, run_id: str) -> str:
     return str(row["state"]) if row else "unknown"
 
 
+def _combined_status(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    import combined_run
+    if not combined_run.is_enabled(db, run_id):
+        return None
+    return combined_run.snapshot(run_id) or {
+        "mode": "mapping", "health": "yellow", "detail": "正在准备岗位映射"
+    }
+
+
 def _status(db: sqlite3.Connection, run: sqlite3.Row) -> dict[str, Any]:
     rid = str(run["run_id"])
     phase, payload = _workflow(db, rid)
@@ -333,6 +342,7 @@ def _status(db: sqlite3.Connection, run: sqlite3.Row) -> dict[str, Any]:
         "response_file": payload.get("response_file"),
         "notice_wait": payload.get("notice_wait"),
         "watchdog": _watchdog(db, rid),
+        "combined": _combined_status(db, rid),
     }
 
 
@@ -366,9 +376,12 @@ def _signature(db: sqlite3.Connection, run: sqlite3.Row) -> str:
     response_file = payload.get("response_file")
     request_mtime = Path(request_file).stat().st_mtime_ns if request_file and Path(request_file).is_file() else 0
     response_exists = bool(response_file and Path(response_file).is_file())
+    combined = _combined_status(db, rid) or {}
     return "|".join(
         [
             rid,
+            str(combined.get("mode")),
+            str(combined.get("pending")),
             _control_state(db, rid),
             str(phase),
             str(request_file),
@@ -484,9 +497,14 @@ def recruiting_respond(run_id: str, response: dict[str, Any]) -> dict[str, Any]:
 
 @mcp.tool()
 def recruiting_control(run_id: str, action: str) -> dict[str, Any]:
-    """Pause, resume or stop a run through the existing ledger controller."""
+    """Pause, resume or stop the unified greeting and reply scheduler."""
     if action not in ("pause", "resume", "stop"):
         raise ValueError("action_must_be_pause_resume_or_stop")
+    import combined_run
+    with _connect() as db:
+        if combined_run.is_enabled(db, run_id):
+            result = combined_run.submit_command(run_id, action, db=db)
+            return {"state": "read", "run_id": run_id, "action": action, "result": result}
     completed = subprocess.run(
         [
             str(RUNTIME_PYTHON),
@@ -539,11 +557,11 @@ def recruiting_start(
     allow_page_mismatch: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Prepare and start one recruiting run in a single call.
+    """Prepare and start one combined greeting and reply run.
 
-    The caller must set the Codex chat title first. This tool preflights the
-    active run, chat window, BOSS page, and then starts the runner and overlay.
-    Set dry_run=True to validate without creating a run or sending greetings.
+    The response job mapping is verified before the first greeting. The caller
+    must set the Codex chat title first. Set dry_run=True to validate without
+    creating a run or sending greetings.
     """
     target = max(1, min(int(target), 150))
     prompt = f"帮我打{company} {position} {target} 个"
@@ -567,8 +585,25 @@ def recruiting_start(
             "required_chat_title": plan_title,
             "provided_chat_title": chat_title,
         }
+    import combined_run
     with _connect() as db:
         active = _active_runs(db)
+        for item in active:
+            rid = item["run_id"]
+            job = combined_run.configured_job(db, rid)
+            if job == {"company": prepared.get("company") or company,
+                       "job": prepared.get("position") or position} and not replace_existing and not dry_run:
+                return {"state": "already_running", **_status(db, _run_row(db, rid))}
+    if active and not dry_run:
+        if not replace_existing:
+            return {"state": "blocked", "reason": "active_run", "active_runs": active,
+                    "hint": "先结束现有运行，或传 replace_existing=true"}
+        for item in active:
+            outcome = recruiting_finish(item["run_id"])
+            if outcome["state"] != "finished":
+                return {"state": "blocked", "reason": "previous_run_still_finishing",
+                        "active_runs": active}
+        active = []
     try:
         if os.environ.get("BOSS_UIA_BACKEND", "uia3").strip().lower() != "uia2":
             resolved = _uia3_json("resolve-window", "--chat-title", str(plan_title))
@@ -670,19 +705,6 @@ def recruiting_start(
             "active_runs": active,
             "warnings": warnings,
         }
-    if active:
-        if not replace_existing:
-            return {
-                "state": "blocked",
-                "reason": "active_run",
-                "active_runs": active,
-                "hint": "先结束现有运行，或传 replace_existing=true",
-            }
-        for item in active:
-            _skill_json("ledger.py", "control", "--run", item["run_id"], "--action", "stop")
-            with _connect() as db:
-                _wait_stopped(db, item["run_id"])
-            _close_overlay(item["run_id"])
     started = _skill_json(
         "quick_start.py", "--plan", str(plan_file), "--start-direct", timeout=90
     )
@@ -722,6 +744,7 @@ def recruiting_start(
         "binding_file": str(binding),
         "overlay": overlay,
         "runner": runner,
+        "combined": {"mode": "mapping", "detail": "先核对自动回复岗位映射"},
         "page": page,
         "page_mismatch": page_mismatch,
         "warnings": warnings,
@@ -738,6 +761,21 @@ def recruiting_finish(run_id: str, open_report: bool = False) -> dict[str, Any]:
         _skill_json("ledger.py", "control", "--run", run_id, "--action", "stop")
         with _connect() as db:
             run = _wait_stopped(db, run_id)
+    import combined_run
+    with _connect() as db:
+        combined = combined_run.is_enabled(db, run_id)
+    if combined:
+        deadline = time.monotonic() + 25
+        with _connect() as db:
+            while combined_run.runtime_alive(db, run_id):
+                if time.monotonic() >= deadline:
+                    return {"state": "stopping", **_status(db, _run_row(db, run_id))}
+                time.sleep(.25)
+            import stop_controller
+            import workspace_paths
+            if not _run_row(db, run_id)["finalized_at"]:
+                stop_controller.finalize(db, run_id, workspace_paths.desktop_dir(), interrupt=False)
+            run = _run_row(db, run_id)
     overlay = _close_overlay(run_id)
     report = run["report_path"]
     opened = False

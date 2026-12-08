@@ -23,6 +23,10 @@ def resume_full_text(data, ocr_text=''):
     return '\n'.join(dict.fromkeys(part.strip() for part in parts if isinstance(part,str) and part.strip()))
 
 
+class CandidateBoundaryBlocked(RuntimeError):
+    """The UI has not reached a verified handoff point."""
+
+
 class WindowsAdapter:
     def __init__(self,db,run,root,hwnd=None,allow_ocr=True):
         self.db,self.run,self.root,self.hwnd=db,run,Path(root),hwnd
@@ -67,14 +71,8 @@ class WindowsAdapter:
             return self._query(action,candidate,processed)
 
     def _query(self,action,candidate=None,processed=None):
-        if not getattr(self, 'recommendation_ready', False):
-            if uia_backend()!='uia2':
-                with focus_trace.select_step('ensure_recommendation'):
-                    ready = self.uia3('ensure-recommendation')
-            else:
-                ready = self.ps('ensure-recommendation.ps1')
-            if ready.get('state') != 'ready':raise RuntimeError('recommendation_page_not_ready')
-            self.recommendation_ready = True
+        if action not in ('HandoffState', 'GreetingReceipt') and not getattr(self, 'recommendation_ready', False):
+            self._open_recommendations()
         if uia_backend()!='uia2':
             args=['query','--action',action]
             if self.hwnd:args+=['--hwnd',str(self.hwnd)]
@@ -96,6 +94,42 @@ class WindowsAdapter:
             path=self.folder/'cursor.json';path.write_text(json.dumps(processed),encoding='utf-8')
             args+=['-SkipFile',str(path)]
         return self.ps('workflow-uia.ps1',*args)
+
+    def _open_recommendations(self):
+        if uia_backend() != 'uia2':
+            with focus_trace.select_step('ensure_recommendation'):
+                ready = self.uia3('ensure-recommendation')
+        else:
+            ready = self.ps('ensure-recommendation.ps1')
+        if ready.get('state') != 'ready':
+            raise CandidateBoundaryBlocked('无法核验推荐牛人页面')
+        self.recommendation_ready = True
+
+    def restore_recommendations(self):
+        """Use the bound BOSS document and recheck the previous recommendation context."""
+        self.recommendation_ready = False
+        try:
+            self._open_recommendations()
+        except RuntimeError as exc:
+            if 'codex_iab_document_lost_rebind_required' not in str(exc) or not self._rebind_boss():
+                raise
+            self._open_recommendations()
+        self.close_for_handoff()
+        job = self.db.execute('SELECT value FROM settings WHERE key=?',
+                              ('boss_page_job/'+self.run,)).fetchone()
+        if job:
+            previous = json.loads(job[0]).get('display_name')
+            if previous and self.query('PageJob').get('display_name') != previous:
+                raise CandidateBoundaryBlocked('回到推荐页后岗位选择已变化，请核对岗位')
+        saved = self.db.execute('SELECT payload FROM workflow_state WHERE run_id=?',
+                                (self.run,)).fetchone()
+        signature = json.loads(saved[0]).get('filter_signature') if saved else None
+        old_filter = json.loads(signature) if signature else {}
+        if old_filter.get('state') == 'read':
+            current = self.query('FilterState')
+            if current != old_filter:
+                raise CandidateBoundaryBlocked('回到推荐页后筛选条件读数已变化，请核对筛选条件')
+        return {'state': 'ready'}
 
     def invoke(self,target,action='Invoke',key=None):
         with focus_trace.select_step("invoke", action=action, target_class=target.get("class_name")):
@@ -170,7 +204,7 @@ class WindowsAdapter:
             raise ValueError('related_recommendations_popup_not_closed')
 
     @focus_trace.traced("select")
-    def select(self,processed):
+    def select(self,processed,*,stable=False):
         focus_trace.checkpoint("select_start")
         rules=recruiting_rules.run_rules(ledger.run_row(self.db,self.run))
         if rules.get('release_policy') == 1410 and self.allow_ocr and not getattr(self,'runtime_checked',False):
@@ -188,6 +222,7 @@ class WindowsAdapter:
             page_layout.prepare(self)
             focus_trace.checkpoint("page_layout_done")
         self.processed=processed
+        self.recommendation_exhausted=False
         if not getattr(self,'page_job_recorded',False):
             observed=self.query('PageJob')
             _,_,fields=ledger.profile_check(Path(ledger.run_row(self.db,self.run)['profile_path']))
@@ -200,6 +235,7 @@ class WindowsAdapter:
             )
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',('boss_page_job/'+self.run,json.dumps(observed,ensure_ascii=False)))
             self.page_job_recorded=True
+        end_seen=False
         for attempt in range(12):
             focus_trace.checkpoint("select_query_start",attempt=attempt)
             result=self.query('Select',processed=processed)
@@ -207,7 +243,7 @@ class WindowsAdapter:
             if result['state']=='candidate':
                 import card_layout
                 candidates=[card for card in result.get('candidates',[result['candidate']]) if not card_layout.promo(card)]
-                if rules.get('page_layout_policy'):
+                if stable or rules.get('page_layout_policy'):
                     visible=[card for card in candidates if card.get('fully_visible',True)]
                     candidate=card_layout.choose(visible or candidates,processed)
                     if candidate and not candidate.get('fully_visible',True):
@@ -226,12 +262,26 @@ class WindowsAdapter:
                         self.hwnd=candidate['hwnd']
                         focus_trace.checkpoint("candidate_chosen",candidate=candidate.get('candidate_name'))
                         return candidate
-            if result.get('reveal_target'):
+            if result.get('scroll_target'):
+                end_seen=False
+                focus_trace.checkpoint("scroll_list_start")
+                self.invoke(result['scroll_target'],'ScrollIntoView')
+                focus_trace.checkpoint("scroll_list_done")
+                time.sleep(.5)
+            elif result.get('reveal_target'):
+                end_seen=False
                 focus_trace.checkpoint("reveal_list_start")
                 self.invoke(result['reveal_target'],'Reveal')
                 focus_trace.checkpoint("reveal_list_done")
                 time.sleep(.5)
+            elif stable and result.get('end_of_list'):
+                if end_seen:
+                    self.recommendation_exhausted=True
+                    return None
+                end_seen=True
+                time.sleep(.5)
             elif attempt<2:
+                end_seen=False
                 time.sleep(.5)
             else:return None
         return None
@@ -423,25 +473,47 @@ class WindowsAdapter:
         return result
 
     @focus_trace.traced("send")
-    def send(self,candidate,mode):
+    def send(self,candidate,mode,*,check_control=False,receipt_document=None):
         focus_trace.checkpoint("send_start")
         found=self.query('Greeting',candidate if mode=='card' else None)
         focus_trace.checkpoint("send_greeting_query_done",state=found.get('state'))
         if found['state']!='found':return dict(state='not-sent',reason='greeting_control_unavailable')
         if found['match']['label']!='打招呼':return dict(state='not-sent',reason='platform_already_contacted')
+        if check_control:
+            if mode!='card' and self.receipt_document()!=receipt_document:
+                return dict(state='not-sent',reason='resume_changed_before_greeting')
+            if ledger.control_state(self.db,self.run)!='running':
+                return dict(state='not-sent',reason='control_changed_before_greeting')
         focus_trace.checkpoint("send_click_start")
         self.invoke(found['match']['target'])
         focus_trace.checkpoint("send_click_done")
         for attempt in range(3):
             focus_trace.checkpoint("send_verify_start",attempt=attempt)
-            result=self.verify(candidate,mode)
+            result=(self.verify(candidate,mode,current_only=True,receipt_document=receipt_document)
+                    if check_control else self.verify(candidate,mode))
             focus_trace.checkpoint("send_verify_done",attempt=attempt,state=result.get('state'))
             if result['state']=='sent':return result
             time.sleep(.2)
         return dict(state='unknown')
 
-    def verify(self,candidate,mode):
-        found=self.query('Greeting',candidate if mode=='card' else None)
+    def receipt_document(self):
+        state=self.query('HandoffState')
+        if state.get('state') != 'recommendation' or state.get('resume_count') != 1:
+            raise CandidateBoundaryBlocked('无法核验当前电子简历的发送回执范围')
+        document=state.get('resume_document') or {}
+        fields=('browser_binding_id','runtime_id','document_url')
+        if not all(document.get(key) for key in fields):
+            raise CandidateBoundaryBlocked('电子简历的回执范围信息不完整')
+        return {key:document[key] for key in fields}
+
+    def verify(self,candidate,mode,*,current_only=False,receipt_document=None):
+        if current_only:
+            if mode=='card':
+                if not candidate.get('card_runtime') or self.query('HandoffState').get('state') != 'recommendation':
+                    return dict(state='unknown')
+            elif not receipt_document or self.receipt_document() != receipt_document:
+                return dict(state='unknown')
+        found=self.query('GreetingReceipt' if current_only else 'Greeting',candidate if mode=='card' else None)
         if found['state']=='found':
             if found['match']['label'] in ('继续沟通','继续打招呼'):return dict(state='sent')
             return dict(state='not-sent',may_retry=True)
@@ -475,6 +547,50 @@ class WindowsAdapter:
             self.invoke(document,'Key','Escape')
         self.detail_open=False
         focus_trace.checkpoint("close_done")
+
+    def close_for_handoff(self):
+        """Close only identified recruiting surfaces, then confirm the stable list."""
+        closed_resume = False
+        closed_related = False
+        clear_reads = 0
+        for _ in range(8):
+            try:
+                state = self.query('HandoffState')
+                if state.get('state') != 'recommendation':
+                    raise CandidateBoundaryBlocked('当前页面不是已绑定的推荐牛人页')
+                self.recommendation_ready = True
+                resume_count = state['resume_count']
+                related = state['related']
+                if resume_count > 1 or related.get('count', 0) > 1:
+                    raise CandidateBoundaryBlocked('有多个简历或推荐弹层，无法确认关闭目标')
+                if resume_count:
+                    clear_reads = 0
+                    if not closed_resume:
+                        target = self.query('Close')
+                        if target.get('state') != 'found':
+                            raise CandidateBoundaryBlocked('未定位到电子简历的关闭按钮')
+                        self.invoke(target['match']['target'])
+                        closed_resume = True
+                elif state['resume_layer']:
+                    clear_reads = 0
+                elif related.get('state') == 'found' or state['related_open']:
+                    clear_reads = 0
+                    if related.get('state') == 'found' and not closed_related:
+                        self.invoke(related['match']['target'])
+                        closed_related = True
+                else:
+                    clear_reads += 1
+                    if clear_reads == 2:
+                        self.detail_open = False
+                        return
+            except (OSError, subprocess.TimeoutExpired, KeyError) as exc:
+                raise CandidateBoundaryBlocked('无法核验简历关闭和推荐列表状态') from exc
+            except RuntimeError as exc:
+                if isinstance(exc, CandidateBoundaryBlocked):
+                    raise
+                raise CandidateBoundaryBlocked(str(exc)) from exc
+            time.sleep(.2)
+        raise CandidateBoundaryBlocked('电子简历或相关推荐弹层未确认关闭')
 
     def prefilter(self,candidate):
         folder=self.folder/('prefilter-'+uuid.uuid4().hex)

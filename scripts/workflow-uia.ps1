@@ -1,5 +1,5 @@
 param(
- [ValidateSet('Select','FilterState','LayoutState','PageJob','ResumePresence','Resume','ResumeFull','PreferredLocation','Greeting','Next','Close','CoworkerTab','RelatedClose','CardOpen')][string]$Action='Select',
+ [ValidateSet('Select','FilterState','LayoutState','PageJob','ResumePresence','Resume','ResumeFull','PreferredLocation','Greeting','GreetingReceipt','Next','Close','CoworkerTab','RelatedClose','HandoffState','CardOpen')][string]$Action='Select',
  [long]$WindowHandle,[string]$SkipFile,[string]$CardRuntime
 )
 $OutputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=$OutputEncoding
@@ -20,15 +20,22 @@ if(!$WindowHandle){
 }
 
 $root=(Get-BossBrowserRoot $WindowHandle)
-$null=Dismiss-BossLoginNotice -Handle $WindowHandle
+if($Action -notin @('HandoffState','GreetingReceipt')){$null=Dismiss-BossLoginNotice -Handle $WindowHandle}
+if($Action -eq 'GreetingReceipt'){$Action='Greeting'}
 $dc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document)
 $docs=@()
 foreach($d in (Get-BossDocuments $root)){
  $v=$null
  if(!$d.Current.IsOffscreen -and $d.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$v) -and $v.Current.Value -match '^https://www\.zhipin\.com/web/(chat/recommend|frame/(recommend|c-resume)/)'){$docs+=@{element=$d;url=$v.Current.Value}}
 }
-if(!$docs.Count){throw 'boss_document_unavailable'}
 function Target($node,$url){return @{browser_binding_id=(Get-BossBindingId);hwnd=$WindowHandle;runtime_id=$node.GetRuntimeId();name=$node.Current.Name;class_name=$node.Current.ClassName;document_url=$url}}
+if($Action -eq 'HandoffState'){
+ $value=$null
+ if(!$root.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -or $value.Current.Value -notmatch '^https://www\.zhipin\.com/web/chat/recommend(?:[/?#]|$)'){
+  @{state='not_recommendation'}|ConvertTo-Json -Compress;exit
+ }
+}
+if(!$docs.Count){throw 'boss_document_unavailable'}
 if($Action -eq 'PreferredLocation'){
  $headerCondition=[System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]@(
   [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'牛人分析器'),
@@ -132,7 +139,7 @@ if($Action -in @('FilterState','LayoutState')){
  if($counts.Count -gt 1){@{state='unknown';reason='filter_count_ambiguous'}|ConvertTo-Json -Compress;exit}
  @{state='read';count=$(if($counts.Count){$counts[0]}else{0});has_number=($counts.Count -gt 0)}|ConvertTo-Json -Compress;exit
 }
-if($Action -eq 'RelatedClose'){
+if($Action -in @('RelatedClose','HandoffState')){
  $cc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty,'boss-popup__close')
  $hits=@()
  foreach($node in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cc)){
@@ -143,7 +150,22 @@ if($Action -eq 'RelatedClose'){
    $hits+=@{label='Close related recommendations';target=(Target $node 'https://www.zhipin.com/web/chat/recommend')}
   }
  }
- if($hits.Count -eq 1){@{state='found';match=$hits[0]}|ConvertTo-Json -Depth 6 -Compress}else{@{state='unavailable';count=$hits.Count}|ConvertTo-Json -Compress}
+ $related=if($hits.Count -eq 1){@{state='found';match=$hits[0]}}else{@{state='unavailable';count=$hits.Count}}
+ if($Action -eq 'HandoffState'){
+  $relatedOpen=$false;$resumeLayer=$false
+  foreach($class in @('anonymous-geek-guide-list-wrapper','lib-standard-resume','boss-layer__lock-scroll')){
+   $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty,$class)
+   foreach($node in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)){
+    if($node.Current.IsOffscreen){continue}
+    if($class -ne 'anonymous-geek-guide-list-wrapper'){$resumeLayer=$true;break}
+    $dialog=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node)
+    if($dialog -and $dialog.Current.ClassName -match '(^| )active($| )'){$relatedOpen=$true;break}
+   }
+  }
+  $resumes=@($docs|Where-Object {$_.url -like '*frame/c-resume/*'})
+  @{state='recommendation';resume_count=$resumes.Count;resume_layer=$resumeLayer;resume_document=$(if($resumes.Count -eq 1){Target $resumes[0].element $resumes[0].url}else{$null});related=$related;related_open=$relatedOpen}|ConvertTo-Json -Depth 7 -Compress;exit
+ }
+ $related|ConvertTo-Json -Depth 6 -Compress
  exit
 }
 if($Action -eq 'PageJob'){
@@ -272,6 +294,15 @@ if($Action -eq 'Select'){
  if($scrollScope){
   $result.scroll_target=Target $scrollScope.element $scrollScope.url
   $result.reveal_target=Find-NextListRevealTarget $scrollScope.element $scrollScope.url $cc
+ }else{
+  $result.end_of_list=$false
+  foreach($d in $docs|Where-Object {$_.url -like '*frame/recommend/*'}){
+   foreach($label in @('没有更多推荐牛人了','没有更多候选人了','没有更多牛人了','暂无推荐牛人','暂无符合条件的牛人','没有符合条件的牛人')){
+    $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$label)
+    if(@($d.element.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)|Where-Object {!$_.Current.IsOffscreen}).Count){$result.end_of_list=$true;break}
+   }
+   if($result.end_of_list){break}
+  }
  }
  if($cards.Count){
   $cards=@($cards|Sort-Object @{Expression={[math]::Round($_.bounds.y/18)}},@{Expression={$_.bounds.x}})

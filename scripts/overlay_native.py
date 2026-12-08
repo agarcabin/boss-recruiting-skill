@@ -204,6 +204,7 @@ class NativeCanvas:
     def __init__(self,window,**options):
         self.window=window;self.items={};self.bindings={};self.serial=itertools.count(1)
         self.hovered=None;self.background=options.get('bg','#010203')
+        self.pointer_inside=False
     def place(self,**_):pass
     def configure(self,**options):
         if 'cursor' in options:
@@ -218,25 +219,36 @@ class NativeCanvas:
     def create_rectangle(self,*bounds,**options):return self.add('rectangle',bounds,**options)
     def create_oval(self,*bounds,**options):return self.add('oval',bounds,**options)
     def create_text(self,x,y,**options):return self.add('text',(x,y,x,y),**options)
+    def bind(self,event,action):self.bindings[None,event]=action
     def tag_bind(self,tag,event,action):self.bindings[tag,event]=action
+    def coords(self,token,*bounds):self.items[token]['bounds']=bounds;self.invalidate()
     def itemconfigure(self,token,**options):self.items[token].update(options);self.invalidate()
     def itemcget(self,token,name):return self.items[token].get(name,'')
     def invalidate(self):self.window.api.user.InvalidateRect(self.window.native_hwnd,None,False)
     def mouse(self,message,x,y):
-        tag=None
-        for item in self.items.values():
-            left,top,right,bottom=item['bounds']
-            if item['kind']!='text' and left<=x<right and top<=y<bottom and item.get('tags'):
-                tag=item['tags'][0];break
         event=SimpleNamespace(x=x,y=y,widget=self)
-        if message==0x02A3:tag=None
+        inside=message != 0x02A3  # WM_MOUSELEAVE
+        if inside != self.pointer_inside:
+            self.pointer_inside=inside
+            action=self.bindings.get((None,'<Enter>' if inside else '<Leave>'))
+            if action:action(event)
+        tag=None
+        if inside:
+            for item in self.items.values():
+                if item.get('state')=='hidden':
+                    continue
+                left,top,right,bottom=item['bounds']
+                if item['kind']!='text' and left<=x<right and top<=y<bottom and item.get('tags'):
+                    tag=item['tags'][0];break
         if tag!=self.hovered:
-            action=self.bindings.get((self.hovered,'<Leave>'))
-            if action:action(event)
+            if self.hovered is not None:
+                action=self.bindings.get((self.hovered,'<Leave>'))
+                if action:action(event)
             self.hovered=tag
-            action=self.bindings.get((tag,'<Enter>'))
-            if action:action(event)
-        if message==0x0200:
+            if tag is not None:
+                action=self.bindings.get((tag,'<Enter>'))
+                if action:action(event)
+        if message in (0x0200,0x0201):
             track=TrackMouse(ctypes.sizeof(TrackMouse),2,self.window.native_hwnd,0)
             self.window.api.user.TrackMouseEvent(ctypes.byref(track))
         if message==0x0201:
@@ -252,7 +264,9 @@ class NativeCanvas:
             area=w.RECT(0,0,width,height);brush=gdi.CreateSolidBrush(color(self.background))
             try:user.FillRect(dc,ctypes.byref(area),brush)
             finally:gdi.DeleteObject(brush)
-            for item in self.items.values():self.draw(dc,item,width)
+            for item in self.items.values():
+                if item.get('state')!='hidden':
+                    self.draw(dc,item,width)
             gdi.BitBlt(target,0,0,width,height,dc,0,0,0x00CC0020)
         finally:
             gdi.SelectObject(dc,previous);gdi.DeleteObject(bitmap);gdi.DeleteDC(dc)

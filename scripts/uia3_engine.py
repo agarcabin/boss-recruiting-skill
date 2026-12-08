@@ -65,7 +65,12 @@ SCROLL_LARGE_INCREMENT = 4
 MAX_NODES = 8000
 
 DOC_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/(chat/recommend|frame/(recommend|c-resume)/)")
+RECOMMENDATION_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/chat/recommend(?:[/?#]|$)")
 ANY_BOSS_RE = re.compile(r"^https://www\.zhipin\.com(?:/|$)")
+RECOMMENDATION_END_LABELS = (
+    "没有更多推荐牛人了", "没有更多候选人了", "没有更多牛人了",
+    "暂无推荐牛人", "暂无符合条件的牛人", "没有符合条件的牛人",
+)
 
 CONTROL_NAMES = {
     CT_BUTTON: "Button",
@@ -259,7 +264,7 @@ def foreground_hwnd():
 # ---------------------------------------------------------------- session
 
 class Session:
-    def __init__(self, binding_path=None, hwnd=0, unbound=False):
+    def __init__(self, binding_path=None, hwnd=0, unbound=False, dismiss_notice=True):
         self.uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
         self.binding_path = binding_path or os.environ.get("BOSS_BROWSER_BINDING", "")
         self.binding = {}
@@ -278,7 +283,8 @@ class Session:
         self._load_binding()
         self.root = self._window_root()
         self.bound = self._bound_document()
-        dismiss_login_notice(self)
+        if dismiss_notice:
+            dismiss_login_notice(self)
 
     # -- binding -----------------------------------------------------
     def _load_binding(self):
@@ -773,6 +779,14 @@ def cmd_select(session, card_runtime=None, skip_file=None):
         "scroll_target": session.target(*scroll_scope) if scroll_scope else None,
         "reveal_target": next_list_reveal_target(session, *scroll_scope) if scroll_scope else None,
     }
+    if scroll_scope is None:
+        navigation["end_of_list"] = any(
+            not is_offscreen(node)
+            for doc in documents
+            if "frame/recommend/" in doc["url"]
+            for label in RECOMMENDATION_END_LABELS
+            for node in session.by_name(doc["element"], label)
+        )
     if cards:
         cards.sort(key=lambda item: (round(item["bounds"]["y"] / 18), item["bounds"]["x"]))
         return {
@@ -1119,10 +1133,10 @@ def cmd_find(session, action, card_runtime=None):
     return {"state": "unavailable", "reason": "current_control_not_unique", "count": len(hits)}
 
 
-def cmd_related_close(session):
+def cmd_related_close(session, scope=None):
     hits = []
     condition = session.uia.CreatePropertyCondition(P_CLASS_NAME, "boss-popup__close")
-    for node in session.find_all(session.root, condition):
+    for node in session.find_all(session.root if scope is None else scope, condition):
         if is_offscreen(node):
             continue
         wrapper = session.parent(node)
@@ -1141,6 +1155,30 @@ def cmd_related_close(session):
     if len(hits) == 1:
         return {"state": "found", "match": hits[0]}
     return {"state": "unavailable", "count": len(hits)}
+
+
+def cmd_handoff_state(session):
+    """Observe the bound recommendation page without activating a control."""
+    if not RECOMMENDATION_URL_RE.match(element_value(session.bound)):
+        return {"state": "not_recommendation"}
+    documents = session.documents()
+    resumes = [doc for doc in documents if "frame/c-resume/" in doc["url"]]
+    resume_layer = any(
+        not is_offscreen(node)
+        for css_class in ("lib-standard-resume", "boss-layer__lock-scroll")
+        for node in session.by_class(session.bound, css_class)
+    )
+    related = cmd_related_close(session, scope=session.bound)
+    related_open = any(
+        not is_offscreen(wrapper)
+        and re.search(r"(^| )active($| )", element_class(session.parent(wrapper)))
+        for wrapper in session.by_class(session.bound, "anonymous-geek-guide-list-wrapper")
+    )
+    return {"state": "recommendation",
+            "resume_count": len(resumes), "resume_layer": resume_layer,
+            "resume_document": (session.target(resumes[0]["element"], resumes[0]["url"])
+                                if len(resumes) == 1 else None),
+            "related": related, "related_open": related_open}
 
 
 def cmd_page_job(session):
@@ -2001,7 +2039,7 @@ def cmd_bind(session, chat_title, tab_id, output_file):
 
 def cmd_ensure_recommendation(binding_path, hwnd=0):
     session = Session(binding_path, hwnd)
-    if re.match(r"^https://www\.zhipin\.com/web/chat/recommend(?:[/?#]|$)", element_value(session.bound)):
+    if RECOMMENDATION_URL_RE.match(element_value(session.bound)):
         return {"state": "ready", "navigated": False}
     links = [
         node for node in session.by_name(session.bound, "推荐牛人")
@@ -2019,7 +2057,7 @@ def cmd_ensure_recommendation(binding_path, hwnd=0):
     for _ in range(20):
         time.sleep(0.25)
         fresh = Session(binding_path, hwnd)
-        if re.match(r"^https://www\.zhipin\.com/web/chat/recommend(?:[/?#]|$)", element_value(fresh.bound)):
+        if RECOMMENDATION_URL_RE.match(element_value(fresh.bound)):
             return {"state": "ready", "navigated": True}
     fail("recommendation_navigation_not_confirmed")
 
@@ -2263,7 +2301,11 @@ def main():
     if command == "ensure-recommendation":
         emit(cmd_ensure_recommendation(args.binding or os.environ.get("BOSS_BROWSER_BINDING", ""), args.hwnd))
         return
-    session = Session(args.binding, args.hwnd, unbound=command in ("bind", "resolve-window"))
+    read_only = command == "message-badge" or (
+        command == "query" and args.action in ("HandoffState", "GreetingReceipt")
+    )
+    session = Session(args.binding, args.hwnd, unbound=command in ("bind", "resolve-window"),
+                      dismiss_notice=not read_only)
 
     if command == "query":
         action = args.action
@@ -2277,8 +2319,12 @@ def main():
             emit(cmd_resume(session, full=action == "ResumeFull"))
         elif action in ("Greeting", "Next", "Close", "CoworkerTab"):
             emit(cmd_find(session, action, args.card_runtime or None))
+        elif action == "GreetingReceipt":
+            emit(cmd_find(session, "Greeting", args.card_runtime or None))
         elif action == "RelatedClose":
             emit(cmd_related_close(session))
+        elif action == "HandoffState":
+            emit(cmd_handoff_state(session))
         elif action == "PageJob":
             emit(cmd_page_job(session))
         elif action == "FilterState":

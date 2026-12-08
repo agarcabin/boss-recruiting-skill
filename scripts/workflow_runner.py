@@ -1,7 +1,7 @@
 """One persistent recruiting scheduler; model handoffs are local files, not user prompts."""
 from __future__ import annotations
 import workspace_paths
-import argparse,contextlib,io,json,os,time
+import argparse,contextlib,io,json,os,subprocess,time
 from pathlib import Path
 from argparse import Namespace
 import ledger,candidate_log,candidate_checks,coworker_progress,recruiting_rules
@@ -20,7 +20,7 @@ WAIT_STATES={'paused','login_required','needs_page','rate_limited','short_view_w
 def phase_activity(phase,data):
     """Classify each persisted slice for later process/time review."""
     scheduler=data.get('scheduler_state')
-    if scheduler in WAIT_STATES:
+    if scheduler in WAIT_STATES or str(scheduler).startswith('combined_'):
         return dict(actor='wait',activity=scheduler,requires_thinking=False)
     handoff=data.get('handoff_kind')
     if phase=='summarize':handoff='summary'
@@ -42,9 +42,21 @@ def call(fn,db,**values):
     return result
 
 
+def finalize_combined_stop(db,run_id,output_root,worker_closed):
+    """Finalize only after a combined run's reply worker has fenced page access."""
+    if not worker_closed or ledger.control_state(db,run_id)!='stopped':
+        return None
+    current=ledger.run_row(db,run_id)
+    if current['finalized_at']:
+        return None
+    import stop_controller
+    return stop_controller.finalize(db,run_id,output_root,interrupt=False)
+
+
 class Runner:
     def __init__(self,db,run_id,adapter,root):
         self.db,self.run,self.adapter,self.root=db,run_id,adapter,Path(root)
+        self.combined=None
         candidate_log.table(db)
         db.execute('''CREATE TABLE IF NOT EXISTS workflow_state(run_id TEXT PRIMARY KEY,
             phase TEXT NOT NULL,payload TEXT NOT NULL,updated_at TEXT NOT NULL)''')
@@ -162,12 +174,113 @@ class Runner:
         self.save()
         return None
 
+    def combined_boundary(self, state):
+        """Retain candidate ownership until its checkpoint is safe to yield."""
+        if state == 'running':
+            if self.data.get('prefetched'):
+                # Older runs could enter select with the next resume already open.
+                self.adapter.close_for_handoff()
+                self.data.pop('prefetched')
+                self.save()
+            if self.phase == 'select':
+                reason = run_safety.quantity_reason(self.db, self.run)
+                if reason:
+                    self.phase = 'complete'
+                    self.data['completion_reason'] = reason
+                    self.save()
+            if self.phase == 'complete' and not self.data.get('greeting_report_finalized'):
+                if self.data.get('last_result') and not self.data.get('combined_checkpoint'):
+                    self.adapter.close_for_handoff()
+                self.data['combined_checkpoint'] = True
+                import stop_controller
+                try:
+                    report = stop_controller.final_report(self.db, self.run, self.root)
+                    self.data.setdefault('exports', []).append(str(report))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.data.setdefault('warnings', []).append('招呼记录待补写：'+str(exc))
+                self.data['greeting_report_finalized'] = True
+                self.save()
+        status = self.combined.tick(greeting_finished=self.phase == 'complete')
+        if status:
+            return self.status(status['state'])
+        if state != 'running':
+            return self.status(state)
+        if self.phase == 'complete':
+            return self.status('combined_listening')
+        return None
+
+    def finish_combined_candidate(self, processed, visits, result, reason):
+        self.adapter.close_for_handoff()
+        self.data = dict(processed=processed, visits=visits, last_result=result,
+                         filter_signature=self.data.get('filter_signature'),
+                         page_job_notice_done=self.data.get('page_job_notice_done'),
+                         combined_checkpoint=True)
+        if reason:
+            self.phase = 'complete'
+            self.data['completion_reason'] = reason
+        else:
+            self.phase = 'select'
+        # Save the result and UI checkpoint before the reply scheduler can take over.
+        self.save()
+
+    def defer_combined_candidate(self):
+        facts = dict(self.data.get('facts', {}))
+        facts.update(decision='review', overall_score=0, hard_requirements=False,
+                     electronic_resume_enabled=False,
+                     pros='判断阶段超时，材料待复核', cons='保留已读取材料，等待人工核对')
+        self.record_payload(facts)
+        for key in ('request_file','response_file','handoff_kind'):
+            self.data.pop(key,None)
+        self.phase='finish'
+
+    def read_combined_receipt(self):
+        result=self.data.get('send_result') or {}
+        if result.get('state','unknown')!='unknown' or self.data.get('read_only_receipt_checked'):
+            return
+        candidate=self.data['candidate']
+        mode=ledger.run_row(self.db,self.run)['evaluation_mode']
+        try:
+            result=self.adapter.verify(candidate,mode,current_only=True,
+                                       receipt_document=self.data.get('receipt_document'))
+        except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired):
+            result=dict(state='unknown')
+        actual=result.get('state','unknown')
+        call(ledger.resolve,self.db,token=self.data['token'],
+             result=actual if actual in ('sent','not-sent') else 'unknown')
+        self.data['send_result']=result
+        self.data['read_only_receipt_checked']=True
+
     def step(self):
-        # Pause/end lives in this scheduler, not in duplicate per-action guards.
         state=ledger.control_state(self.db,self.run)
+        combined=getattr(self,'combined',None)
+        if combined and self.phase in ('select','complete'):
+            blocked=self.combined_boundary(state)
+            if blocked:
+                return blocked
+            # A control command or the reply worker can change the run during handoff.
+            state=ledger.control_state(self.db,self.run)
+        elif combined and state=='running':
+            blocked=combined.guard_candidate()
+            if blocked:
+                if self.phase=='verify':
+                    self.read_combined_receipt()
+                if (self.phase not in ('verify','followups','favorite','finish','next')
+                        or not combined.may_close_candidate()):
+                    return self.status(blocked['state'])
+                if self.phase=='verify':
+                    call(candidate_log.sync,self.db,run=self.run,
+                         candidate_id=self.data['candidate']['candidate_id'],output_root=self.root)
+                    self.data['sent']=(self.data.get('send_result',{}).get('state')=='sent')
+                if self.phase in ('verify','followups','favorite'):
+                    self.phase='finish'
+                    return None
         if state!='running':
             self.resume_ime_quiet_since=None
+            if combined and self.phase=='verify':
+                # After a click, collect the receipt even when no further send can start.
+                self.read_combined_receipt()
             return self.status(state)
+        self.data.pop('read_only_receipt_checked',None)
         if self.data.get('resume_ime_pending'):
             waiting=self.wait_for_resume_ime()
             if waiting:
@@ -175,6 +288,12 @@ class Runner:
         run=ledger.run_row(self.db,self.run);mode=run['evaluation_mode']
         candidate=self.data.get('candidate',{});cid=candidate.get('candidate_id')
         phase=self.phase
+        if (combined and phase in ('read','worker_read','assess','summarize')
+                and self.data.get('visit_hash') and self.data.get('handoff_kind') in AI_HANDOFFS
+                and ledger.active_elapsed_seconds(self.db,self.run)-
+                    self.data.get('phase_started_elapsed',0)>=60):
+            self.defer_combined_candidate()
+            return None
         hr_timing = 'hr_job_config' in recruiting_rules.run_rules(run)
         worker_v2=recruiting_rules.worker_v2(recruiting_rules.run_rules(run))
         timing_policy = recruiting_rules.run_rules(run).get('view_wait_policy')
@@ -183,12 +302,22 @@ class Runner:
             reason=run_safety.quantity_reason(self.db,self.run)
             if reason:
                 self.phase='complete';self.data['completion_reason']=reason
-                return self.status('complete')
+                return None if combined else self.status('complete')
             if recruiting_rules.run_rules(run).get('list_prefilter'):
                 self.adapter.close()
                 self.data.pop('prefetched',None)
-            candidate=self.data.pop('prefetched',None) or self.adapter.select(self.data.get('processed',[]))
-            if candidate is None:return self.status('needs_page')
+            candidate=self.data.pop('prefetched',None)
+            if not candidate:
+                if combined:
+                    candidate=self.adapter.select(self.data.get('processed',[]),stable=True)
+                else:
+                    candidate=self.adapter.select(self.data.get('processed',[]))
+            if candidate is None:
+                if combined and getattr(self.adapter,'recommendation_exhausted',False):
+                    self.phase='complete';self.data['completion_reason']='recommendations_exhausted'
+                    return None
+                return self.status('needs_page')
+            self.data.pop('combined_checkpoint',None)
             self.data.update(candidate=candidate,warnings=[],attempts=0)
             messages=[]
             adjustment=False
@@ -468,6 +597,8 @@ class Runner:
             for key in ('request_file','response_file','handoff_kind'):self.data.pop(key,None)
             self.phase='send' if self.data['decision']=='greet' else 'favorite';return None
         if phase=='send':
+            if combined and mode!='card':
+                self.data['receipt_document']=self.adapter.receipt_document()
             reservation=call(ledger.reserve,self.db,run=self.run,candidate_id=cid)
             if reservation['state']=='rate_limited':
                 self.data.setdefault('rate_wait_started',short_view_wait.active_clock(self.db,self.run))
@@ -480,8 +611,19 @@ class Runner:
             self.data['token']=reservation['token'];self.data['attempts']+=1
             # Persist before dispatch: a restarted worker verifies, it does not blindly resend.
             self.phase='verify';self.save()
-            try:result=self.adapter.send(candidate,mode)
+            try:
+                result=(self.adapter.send(candidate,mode,check_control=True,
+                                          receipt_document=self.data.get('receipt_document')) if combined
+                        else self.adapter.send(candidate,mode))
             except (OSError,RuntimeError,ValueError) as exc:result=dict(state='unknown',error=str(exc))
+            except subprocess.TimeoutExpired as exc:
+                if not combined:
+                    raise
+                result=dict(state='unknown',error=str(exc))
+            if combined and result.get('reason')=='control_changed_before_greeting':
+                call(ledger.resolve,self.db,token=self.data['token'],result='not-sent')
+                self.phase='send';self.data['attempts']-=1
+                return self.status(ledger.control_state(self.db,self.run))
             if result.get('state')=='rate_limited':
                 self.data.setdefault('rate_wait_started',short_view_wait.active_clock(self.db,self.run))
                 self.phase='send';self.data['rate_limit']=result;self.data['attempts']-=1
@@ -492,7 +634,9 @@ class Runner:
         if phase=='verify':
             result=self.data.get('send_result')
             if not result or result.get('state')=='unknown':
-                result=self.adapter.verify(candidate,mode)
+                result=(self.adapter.verify(candidate,mode,current_only=True,
+                                             receipt_document=self.data.get('receipt_document'))
+                        if combined else self.adapter.verify(candidate,mode))
                 actual=result.get('state','unknown')
                 call(ledger.resolve,self.db,token=self.data['token'],result=actual if actual in ('sent','not-sent') else 'unknown')
             if result and result.get('may_retry') and self.data['attempts']<2:
@@ -525,12 +669,15 @@ class Runner:
         if phase=='next':
             report_batch.flush_now(self.db)
             import card_layout
-            receipt = card_layout.receipt(candidate) if recruiting_rules.run_rules(run).get('page_layout_policy') else candidate.get('card_runtime')
+            receipt = card_layout.receipt(candidate) if combined or recruiting_rules.run_rules(run).get('page_layout_policy') else candidate.get('card_runtime')
             processed=self.data.get('processed',[])+([receipt] if candidate.get('card_runtime') else [])
             count=self.data.get('visits',0)+1
             reason=run_safety.quantity_reason(self.db,self.run)
             completed=dict(candidate=candidate,sent=self.data.get('sent',False),favorite=self.data.get('favorite'),warnings=self.data.get('warnings',[]))
             if reason and ((modern_timing and timing_policy != 3) or not hr_timing):
+                if combined:
+                    self.finish_combined_candidate(processed,count,completed,reason)
+                    return None
                 self.data=dict(processed=processed,visits=count,last_result=completed)
                 self.phase='complete';self.data['completion_reason']=reason
                 return self.status('complete')
@@ -555,6 +702,11 @@ class Runner:
                 wait=(dict(state='ready',retry_after_seconds=0,seconds=0) if short_view_wait.coworker_exempt(recruiting_rules.run_rules(run), self.data.get('coworker_result'), self.data.get('decision')) or list_only or (worker_v2 and self.data.get(clock_key) is None)
                       else short_view_wait.plan(self.db,self.run,self.data['visit_hash'],elapsed))
             self.data['short_view_wait']=wait
+            if combined:
+                if wait['retry_after_seconds']:
+                    return self.status('short_view_wait')
+                self.finish_combined_candidate(processed,count,completed,reason)
+                return None
             if reason and hr_timing:
                 if wait['retry_after_seconds']:return self.status('short_view_wait')
                 self.data=dict(processed=processed,visits=count,last_result=completed)
@@ -604,13 +756,23 @@ class Runner:
                     if ledger.control_state(self.db,self.run)=='running':
                         call(ledger.control,self.db,run=self.run,action='pause')
                     result=self.status(ledger.control_state(self.db,self.run))
+                except subprocess.TimeoutExpired:
+                    if (not getattr(self,'combined',None) or self.phase not in ('read','worker_read')
+                            or not self.data.get('visit_hash')):
+                        raise
+                    self.defer_combined_candidate()
+                    result=None
                 except (OSError,RuntimeError,ValueError) as exc:
                     import page_layout
                     self.data['error']=str(exc)
                     import resume_diagnostics
                     candidate=self.data.get('candidate',{})
                     resume_diagnostics.record(self.db,self.run,candidate.get('candidate_id') or 'run:'+self.run,'流程执行',exc,event='workflow_error')
-                    if isinstance(exc,page_layout.LayoutBlocked):
+                    boundary_blocked=False
+                    if getattr(self,'combined',None):
+                        from workflow_windows import CandidateBoundaryBlocked
+                        boundary_blocked=isinstance(exc,CandidateBoundaryBlocked)
+                    if isinstance(exc,page_layout.LayoutBlocked) or boundary_blocked:
                         call(ledger.control,self.db,run=self.run,action='pause')
                         result=self.status('paused')
                     else:
@@ -667,6 +829,10 @@ def main():
                 if alive:raise ValueError('runner_already_running')
             db.execute('INSERT OR REPLACE INTO workflow_owner VALUES (?,?,?)',(args.run,os.getpid(),run_safety.process_birth(os.getpid())))
         try:
+            from combined_run import CombinedRun
+            runner.combined=CombinedRun.create(db,args.run,adapter)
+            if runner.combined and not args.worker:
+                raise ValueError('combined_requires_background_worker')
             try:
                 applied=foreground_lock.apply(db,args.run)
                 db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
@@ -678,10 +844,12 @@ def main():
                            ('foreground_lock/state/'+args.run,
                             json.dumps(dict(state='failed',error=str(exc)),ensure_ascii=False)))
                 db.commit()
+            if runner.combined:
+                runner.combined.start()
             page_retries=0
             while True:
                 result=runner.advance()
-                if result['state']=='complete':
+                if result['state']=='complete' and not runner.combined:
                     run_safety.request_stop(db,args.run,runner.data.get('completion_reason','quantity_complete'))
                     import stop_controller
                     stop_controller.finalize(db,args.run,args.output_root,interrupt=False)
@@ -690,11 +858,19 @@ def main():
                 if result['state'] in ('complete','stopped','needs_attention'):break
                 if result['state']=='needs_page':
                     page_retries+=1
-                    if page_retries>3:break
+                    if page_retries>3 and not runner.combined:break
                     time.sleep(1);continue
                 page_retries=0
                 time.sleep(1 if result['state']=='rate_limited' else .5 if result['state']!='candidate_complete' else 0)
-        finally:db.execute('DELETE FROM workflow_owner WHERE run_id=? AND pid=?',(args.run,os.getpid()))
+        finally:
+            try:
+                combined_closed=True
+                if runner.combined:
+                    combined_closed=runner.combined.close()
+                if runner.combined:
+                    finalize_combined_stop(db,args.run,args.output_root,combined_closed)
+            finally:
+                db.execute('DELETE FROM workflow_owner WHERE run_id=? AND pid=?',(args.run,os.getpid()))
 
 
 if __name__=='__main__':

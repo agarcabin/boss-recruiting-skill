@@ -36,6 +36,11 @@ def close_previous(db, keep_run=None, root=None):
     has_worker = db.execute("SELECT 1 FROM sqlite_master WHERE name='workflow_owner'").fetchone()
     if has_worker:
         ids.update(r[0] for r in db.execute('SELECT run_id FROM workflow_owner'))
+    import combined_run
+    # Other launchers share this barrier while a combined reply is draining.
+    for run_id in ids - {keep_run}:
+        if combined_run.runtime_alive(db, run_id):
+            raise ValueError('combined_run_finish_before_replacement')
     results = []
     for run_id in sorted(ids):
         if run_id == keep_run:

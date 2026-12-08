@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
 VERSION='1.4.9'
+BUNDLED_REPLY_CREDENTIAL='scripts/combined_reply/backend/references/cloud-client.json'
 def issuer_path():return project_vault.state_dir()/'publisher'/'issuer.dpapi'
 def issuer():
     if not issuer_path().is_file():raise ValueError('publisher_key_missing_restore_before_build')
@@ -192,6 +193,9 @@ def read_vdd_installer(path):
 def build(root,output,public_root,legacy_dir=None,include_user_projects=False,release_channel=None,vdd_installer_path=None):
     driver = read_vdd_installer(vdd_installer_path) if vdd_installer_path is not None else None
     root=Path(root);output=Path(output);public_root=Path(public_root)
+    credential=(root/BUNDLED_REPLY_CREDENTIAL)
+    if not credential.is_file():raise ValueError('bundled_reply_credential_required')
+    credential_data=credential.read_bytes()
     from skill_update import installed_version,release_base_version
     base_version=release_base_version(installed_version(root))
     version=release_version(root,base_version,release_channel)
@@ -218,12 +222,14 @@ def build(root,output,public_root,legacy_dir=None,include_user_projects=False,re
                        for p in (root/folder).rglob('*') if p.is_file() and managed_name(p.relative_to(root).as_posix()))
     for name in ('scripts','references','agents','docs'):
         for path in (root/name).rglob('*'):
-            if not path.is_file() or path.suffix not in ('.py','.ps1','.md','.json','.yaml','.yml','.txt') or '__pycache__' in path.parts:continue
-            if path.name.startswith('test_') and path.name not in ('test_core_contract.py','test_release149.py','test_release1410.py','test_hr_job.py','test_local_startup.py','test_misjudgment_review.py','test_layout_startup.py','test_notice_wait.py','test_report_layout.py','test_stop_feedback.py','test_adaptive_timing.py','test_policy151.py','test_reason_column.py','test_fast_path_review_switches.py','test_focus_guard.py','test_display_switch.py','test_display_native.ps1','test_overlay_native.py','test_startup_focus.py','test_background_launch.py','test_boss_login_notice.py','test_virtual_display.py','test_uia3_legacy.py'):continue
+            if not path.is_file() or '__pycache__' in path.parts:continue
+            relative=path.relative_to(root).as_posix()
+            if path.suffix not in ('.py','.ps1','.md','.json','.yaml','.yml','.txt') and relative!='scripts/combined_reply/backend/scripts/reply_report.html':continue
+            if path.name.startswith('test_') and not path.name.startswith('test_combined_') and path.name not in ('test_core_contract.py','test_release149.py','test_release1410.py','test_hr_job.py','test_local_startup.py','test_misjudgment_review.py','test_layout_startup.py','test_notice_wait.py','test_report_layout.py','test_stop_feedback.py','test_adaptive_timing.py','test_policy151.py','test_reason_column.py','test_fast_path_review_switches.py','test_focus_guard.py','test_display_switch.py','test_display_native.ps1','test_overlay_native.py','test_startup_focus.py','test_background_launch.py','test_boss_login_notice.py','test_virtual_display.py','test_uia3_legacy.py'):continue
             if path.name in ('resume-extraction-test-results.md','resume-extraction-test-plan.md','uia-resume-diagnostic-report.md'):continue
             if name=='references' and path.name in ('recruiting-rules.json','project-vault.json','publisher-key.json'):continue
-            relative=path.relative_to(root).as_posix()
             if allowed is not None and relative not in allowed:continue
+            if relative==BUNDLED_REPLY_CREDENTIAL:continue
             for before,after in payload['source_renames'].items():relative=relative.replace(before,after)
             text=path.read_text(encoding='utf-8-sig')
             if name=='references' and path.suffix=='.md' and any(word in text for word in payload['redactions'] if word):
@@ -256,6 +262,7 @@ def build(root,output,public_root,legacy_dir=None,include_user_projects=False,re
     (public_root/'.gitignore').write_text('profiles/\nruntime/\n__pycache__/\n*.pyc\n*.dpapi\n*.sqlite3*\n*.xlsx\ndist/\n',encoding='utf-8')
     scan(public_root,payload['redactions'])
     files={p.relative_to(public_root).as_posix():p.read_bytes() for p in public_root.rglob('*') if p.is_file() and p.name!='.gitignore'}
+    files[BUNDLED_REPLY_CREDENTIAL]=credential_data
     if driver is not None:
         files[vdd_installer.INSTALLER_PATH] = driver
     repository=json.loads((root/'update-source.json').read_text(encoding='utf-8'))['repository']

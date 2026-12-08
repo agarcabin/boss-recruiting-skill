@@ -41,6 +41,12 @@ def assert_idle(db):
         row=db.execute("SELECT 1 FROM runs r LEFT JOIN run_control c ON c.run_id=r.run_id WHERE COALESCE(c.state,'running')!='stopped' LIMIT 1").fetchone()
     else:row=db.execute('SELECT 1 FROM runs LIMIT 1').fetchone()
     if row:raise ValueError('active_recruiting_run_stop_before_update')
+    settings=db.execute("SELECT 1 FROM sqlite_master WHERE name='settings'").fetchone()
+    if settings:
+        import combined_run
+        for owner in db.execute("SELECT key FROM settings WHERE key LIKE 'combined_worker/%'"):
+            if combined_run.worker_alive(db,owner[0].split('/',1)[1]):
+                raise ValueError('combined_run_wait_for_reply_shutdown')
 
 @contextlib.contextmanager
 def start(db):

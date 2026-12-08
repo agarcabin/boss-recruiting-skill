@@ -236,12 +236,14 @@ def active_elapsed_seconds(db: sqlite3.Connection, run_id: str, at: datetime | N
     return max(0, int(elapsed))
 
 
-def control(db: sqlite3.Connection, args: argparse.Namespace) -> None:
+def control(db: sqlite3.Connection, args: argparse.Namespace, *, emit=True) -> dict:
     if args.action == "stop":
         before = control_state(db, args.run)
         run_safety.request_stop(db, args.run, "manual_stop")
-        output(state="stopped", changed=before != "stopped", reason="manual_stop")
-        return
+        result = dict(state="stopped", changed=before != "stopped", reason="manual_stop")
+        if emit:
+            output(**result)
+        return result
     at = now()
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -293,7 +295,10 @@ def control(db: sqlite3.Connection, args: argparse.Namespace) -> None:
     except Exception:
         db.rollback()
         raise
-    output(state=after, changed=after != before, reason=reason)
+    result = dict(state=after, changed=after != before, reason=reason)
+    if emit:
+        output(**result)
+    return result
 
 
 def gate(db: sqlite3.Connection, args: argparse.Namespace) -> None:

@@ -13,7 +13,7 @@ import powershell_host
 from windows_process import hidden_options
 
 
-def poll(db, run_id):
+def observe(db, run_id):
     binding_path, _ = display_switch.saved_binding(db, run_id)
     if os.environ.get('BOSS_UIA_BACKEND','uia3').strip().lower()!='uia2':
         root=Path(__file__).resolve().parent.parent
@@ -32,6 +32,11 @@ def poll(db, run_id):
     count = observed['count']
     if count < 0:
         raise ValueError('message_badge_negative')
+    return count
+
+
+def poll(db, run_id):
+    count = observe(db, run_id)
     key = 'message_badge/' + run_id
     row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
     previous = json.loads(row[0])['count'] if row else None

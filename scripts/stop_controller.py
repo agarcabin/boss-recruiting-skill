@@ -163,9 +163,11 @@ def finalize(db,run_id,root,interrupt=True,opener=None):
         raise
 
 def poll(db,run_id,root,interrupt=True,opener=None):
+    from combined_run import is_enabled
     run=ledger.run_row(db,run_id)
     reason=run['stop_reason']
-    if not reason and run_safety.quantity_reason(db,run_id) and ledger.active_progress(db,run_id) is None:
+    if (not reason and not is_enabled(db,run_id)
+            and run_safety.quantity_reason(db,run_id) and ledger.active_progress(db,run_id) is None):
         reason=run_safety.quantity_reason(db,run_id)
     if reason:
         run_safety.request_stop(db,run_id,reason)

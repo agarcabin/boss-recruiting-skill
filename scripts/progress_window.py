@@ -28,6 +28,7 @@ from overlay_native import NativeRoot
 from keep_awake import KeepAwake
 from report_paths import report_path
 from report_snapshot import create as report_snapshot
+from workflow_paths import workflow_dir
 
 
 CN_TZ = timezone(timedelta(hours=8))
@@ -60,6 +61,84 @@ BUTTON_DISABLED_BG = "#26333E"
 BUTTON_BORDER = "#3C4D5D"
 DISPLAY_BUTTON_COLORS = dict(yellow=('#FACC15','#FDE047'),green=('#22C55E','#4ADE80'))
 SIGNAL_COLORS = dict(green='#4ADE80',yellow='#F6C857',red='#EF6262',gray='#94A3B8')
+COMBINED_WIDTH = 866
+COMBINED_HEIGHT = 148
+EDGE_WIDTH = 264
+EDGE_HEIGHT = 9
+EDGE_SIGNAL_WIDTH = 38
+EDGE_COLLAPSE_DELAY_MS = 280
+EDGE_TRACK = '#405160'
+EDGE_PROGRESS = '#72DBCA'
+COMBINED_MODES = {
+    'mapping': ('岗位匹配', 'yellow'),
+    'greeting': ('正在招呼', 'green'),
+    'reply': ('正在回复', 'green'),
+    'quiet': ('等待新消息', 'green'),
+    'switching': ('正在交接', 'yellow'),
+    'paused': ('已暂停', 'yellow'),
+    'blocked': ('运行受阻', 'red'),
+    'listening': ('正在监听', 'green'),
+    'stopping': ('正在终止', 'yellow'),
+    'stopped': ('已结束', 'gray'),
+}
+COMBINED_COMMAND_LABELS = {
+    'pause': '已请求暂停，等待安全交接',
+    'resume': '已请求继续',
+    'stop': '已请求终止，正在等待收尾',
+    'toggle_display': '已请求切屏，等待安全交接',
+    'reply_current': '已请求优先回复当前会话',
+    'settings': '已请求打开回复设置',
+    'reply_report': '已请求打开回复报告',
+}
+
+
+def read_combined_snapshot(path):
+    try:
+        snapshot = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(snapshot, dict) or snapshot.get('mode') not in COMBINED_MODES:
+            raise ValueError('invalid_combined_snapshot')
+        return snapshot
+    except FileNotFoundError:
+        return dict(mode='mapping', health='yellow', detail='正在等待运行器完成岗位准备')
+    except (OSError, ValueError, TypeError):
+        return dict(mode='blocked', health='red', detail='合并运行状态暂时无法读取')
+
+
+def nonnegative_number(value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def combined_status(reply):
+    mode = reply['mode']
+    label, default_health = COMBINED_MODES[mode]
+    health = reply.get('health')
+    signal = health if health in ('red', 'yellow', 'green') else default_health
+    progress = nonnegative_number(reply.get('progress'))
+    eta = ''
+    if mode == 'quiet':
+        seconds = nonnegative_number(reply.get('quiet_seconds'))
+        if seconds is None:
+            seconds = nonnegative_number(reply.get('remaining_seconds'))
+        if seconds is not None:
+            eta = f'静默倒计时 {math.ceil(seconds)} 秒'
+            if progress is None:
+                progress = 1 - min(1, seconds / 30)
+    elif mode == 'reply':
+        seconds = nonnegative_number(reply.get('remaining_seconds'))
+        eta = f'预计剩余 {math.ceil(seconds)} 秒' if seconds is not None else '回复处理中'
+    else:
+        progress = None
+    return label, signal, eta, min(1, progress) if progress is not None else None
+
+
+def combined_metrics(reply, eta):
+    fields = []
+    for field, label in (('pending', '待回复'), ('sent', '已回复'), ('handoff', '待人工')):
+        value = nonnegative_number(reply.get(field))
+        fields.append(f'{label} {int(value) if value is not None else "—"}')
+    return ' · '.join(fields + ([eta] if eta else []))
 
 
 def indicator(data):
@@ -172,6 +251,16 @@ def enable_dpi_awareness() -> None:
     ctypes.windll.user32.SetProcessDPIAware()
 
 
+def layout_dpi_scale(window):
+    if not hasattr(window, 'native_hwnd'):
+        return 1.0
+    try:
+        dpi = ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(window.native_hwnd))
+    except (AttributeError, OSError):
+        return 1.0
+    return dpi / 96 if dpi else 1.0
+
+
 def _top_level_handle(widget: tk.Misc) -> int:
     if hasattr(widget,'native_hwnd'):return int(widget.native_hwnd)
     hwnd = widget.winfo_id()
@@ -215,7 +304,10 @@ def configure_overlay_windows(status_window: tk.Tk, button_window: tk.Toplevel) 
     status_style |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
     _set_window_style(status_hwnd, (status_style & ~WS_EX_TRANSPARENT) if shared else (status_style | WS_EX_TRANSPARENT))
     if shared:
-        if not ctypes.windll.user32.SetLayeredWindowAttributes(wintypes.HWND(status_hwnd),0x030201,round(PANEL_ALPHA*255),3):
+        alpha = getattr(status_window, 'progress_alpha', PANEL_ALPHA)
+        if not isinstance(alpha, (int, float)):
+            alpha = PANEL_ALPHA
+        if not ctypes.windll.user32.SetLayeredWindowAttributes(wintypes.HWND(status_hwnd),0x030201,round(alpha*255),3):
             raise OSError('无法设置悬浮窗透明度。')
         flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED
         ctypes.windll.user32.SetWindowPos(wintypes.HWND(status_hwnd), wintypes.HWND(-1), 0, 0, 0, 0, flags)
@@ -242,7 +334,8 @@ def pin_overlay_to_primary(status_window,button_window,native=None):
     shared = _top_level_handle(status_window) == _top_level_handle(button_window)
     widths = [status_window.winfo_width()] if shared else [status_window.winfo_width(), button_window.winfo_width()]
     left = work[0] + max(0, (work[2]-work[0]-sum(widths))//2)
-    top = work[1] + PANEL_TOP
+    offset = getattr(status_window, 'progress_top_offset', PANEL_TOP)
+    top = work[1] + (offset if isinstance(offset, int) else PANEL_TOP)
     positions = ((status_window,left),) if shared else ((status_window,left),(button_window,left+widths[0]))
     for widget, x in positions:
         hwnd=_top_level_handle(widget)
@@ -460,6 +553,7 @@ class ProgressWindow:
         self.root, self.db_path, self.run_id, self.output_root = root, db_path, run_id, output_root
         root.withdraw()
         self.demo = demo
+        self.combined = self.combined_mode_enabled()
         self.wake = KeepAwake()
         self.timer: str | None = None
         self.detail_metrics_key: tuple | None = None
@@ -468,97 +562,41 @@ class ProgressWindow:
         self.display_result = None
         self.display_notice = ''
         self.display_notice_until = 0
-        self.display_button=dict(label='主屏',color='yellow')
+        self.display_button=dict(label='副屏',color='yellow')
         self.last_message_poll = 0.0
         self.message_poll_busy = False
         logical_screen_width = max(1, root.winfo_screenwidth())
         physical_screen_width = ctypes.windll.user32.GetSystemMetrics(0) if os.name == "nt" else logical_screen_width
-        self.ui_scale = max(1.0, physical_screen_width / logical_screen_width,
-                            (STATUS_WIDTH+BUTTON_WIDTH)/max(1,logical_screen_width))
-        root.title("自动打招呼 · 演示窗口" if demo else "自动打招呼 · 运行进度")
+        preferred_width = COMBINED_WIDTH if self.combined else STATUS_WIDTH + BUTTON_WIDTH
+        available_width = logical_screen_width
+        if self.combined and os.name == 'nt':
+            primary = display_switch.primary_monitor(display_switch.NativeDisplays().monitors())
+            available_width = max(1, primary['work'][2] - primary['work'][0] - 8)
+        pixel_ratio = max(1.0, physical_screen_width / logical_screen_width)
+        dpi_scale = layout_dpi_scale(root) if self.combined else 1.0
+        self.ui_scale = max(pixel_ratio / dpi_scale, preferred_width / available_width)
+        if self.combined:
+            root.progress_top_offset = 0
+            root.progress_alpha = 0.94
+            self.combined_path = workflow_dir(run_id) / 'combined.json'
+            self.edge_collapsed = True
+            self.edge_timer = None
+            self.last_command = None
+            self.hovered_buttons = set()
+            title = '自动打招呼与回复 · 运行进度'
+        else:
+            title = '自动打招呼 · 演示窗口' if demo else '自动打招呼 · 运行进度'
+        root.title(title)
         root.overrideredirect(True)
         root.configure(bg=TRANSPARENT_KEY)
-        root.attributes("-alpha", PANEL_ALPHA)
+        root.attributes("-alpha", getattr(root, 'progress_alpha', PANEL_ALPHA))
         try:
             root.attributes("-transparentcolor", TRANSPARENT_KEY)
         except tk.TclError:
             pass
 
-        status_width = round(STATUS_WIDTH / self.ui_scale)
-        button_width = round(BUTTON_WIDTH / self.ui_scale)
-        panel_height = round(PANEL_HEIGHT / self.ui_scale)
-        panel_top = round(PANEL_TOP / self.ui_scale)
-        total_width = status_width + button_width
-        left = max(0, (root.winfo_screenwidth() - total_width) // 2)
-        root.geometry(f"{total_width}x{panel_height}+{left}+{panel_top}")
         self.button_window = root
-
-        self.status_canvas = (root.make_canvas if hasattr(root,'native_hwnd') else lambda **options:tk.Canvas(root,**options))(
-            width=total_width, height=panel_height,
-            bg=TRANSPARENT_KEY, highlightthickness=0, bd=0,
-        )
-        self.status_canvas.place(x=0, y=0, relwidth=1, relheight=1)
-        rounded_radius = round(18 / self.ui_scale)
-        _rounded_rectangle(
-            self.status_canvas, 0, 0, total_width, panel_height, rounded_radius,
-            fill=PANEL_BG, outline=PANEL_BORDER, width=1,
-        )
-        self.state_dot = self.status_canvas.create_oval(
-            round(14 / self.ui_scale), round((PANEL_HEIGHT-INDICATOR_DIAMETER)/2 / self.ui_scale),
-            round((14+INDICATOR_DIAMETER) / self.ui_scale), round((PANEL_HEIGHT+INDICATOR_DIAMETER)/2 / self.ui_scale),
-            fill="#4ADE80", outline="",
-        )
-        self.state_count = self.status_canvas.create_text(
-            round((14+INDICATOR_DIAMETER/2) / self.ui_scale), round((PANEL_HEIGHT/2) / self.ui_scale),
-            text="", fill="#FFFFFF",
-            font=("Microsoft YaHei UI", -max(9,round(18/self.ui_scale)), "bold"),
-        )
-        self.state_item = self.status_canvas.create_text(
-            round(TEXT_LEFT / self.ui_scale), round(24 / self.ui_scale),
-            text="正在读取账本…", anchor="w", fill=PANEL_FG,
-            font=("Microsoft YaHei UI", -max(8,round(13/self.ui_scale)), "bold"),
-        )
-        self.detail_item = self.status_canvas.create_text(
-            round(TEXT_LEFT / self.ui_scale), round(51 / self.ui_scale),
-            text="", anchor="w", fill=PANEL_MUTED,
-            font=("Microsoft YaHei UI", -max(7,round(11/self.ui_scale))),
-        )
-
-        self.button_canvas = self.status_canvas
-        geometry=button_geometry(self.ui_scale)
-        button_y=geometry["y"];button_gap=geometry["gap"];button_x=status_width+geometry["x"]
-        button_h=geometry["height"];button_widths=geometry["widths"]
-        self.button_rects = []
-        self.button_texts = []
-        self.button_enabled = [False, True, True, True]
-        labels = ["暂停", "结束", "查看报告", "主屏"]
-        for index, (label, width) in enumerate(zip(labels, button_widths)):
-            x1 = button_x + sum(button_widths[:index]) + button_gap * index
-            x2 = x1 + width
-            rect = _rounded_rectangle(
-                self.button_canvas, x1, button_y, x2, button_y + button_h,
-                round(12 / self.ui_scale), fill=BUTTON_BG, outline=BUTTON_BORDER, width=1,
-                tags=(f"button-{index}",),
-            )
-            text = self.button_canvas.create_text(
-                (x1 + x2) / 2, button_y + button_h / 2,
-                text=label, fill="#F4F7FA", font=("Microsoft YaHei UI", -max(7,round(11/self.ui_scale))),
-                tags=(f"button-{index}",),
-            )
-            self.button_rects.append(rect)
-            self.button_texts.append(text)
-            self.button_canvas.tag_bind(
-                f"button-{index}", "<Enter>",
-                lambda _e, button_index=index: self._hover_button(button_index, True),
-            )
-            self.button_canvas.tag_bind(
-                f"button-{index}", "<Leave>",
-                lambda _e, button_index=index: self._hover_button(button_index, False),
-            )
-        self.button_canvas.tag_bind("button-0", "<Button-1>", lambda _e: self.pause_or_resume() if self.pause_enabled else None)
-        self.button_canvas.tag_bind("button-1", "<Button-1>", lambda _e: self.stop())
-        self.button_canvas.tag_bind("button-2", "<Button-1>", lambda _e: self.open_report())
-        self.button_canvas.tag_bind("button-3", "<Button-1>", lambda _e: self.toggle_display())
+        self.create_panel()
 
         root.withdraw()
         self.button_window.withdraw()
@@ -588,10 +626,163 @@ class ProgressWindow:
             configure_overlay_windows(root,self.button_window)
         self.refresh()
 
+    def combined_mode_enabled(self):
+        if self.demo:
+            return False
+        from combined_run import is_enabled
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            return is_enabled(db, self.run_id)
+
+    def create_panel(self):
+        root = self.root
+        scale = self.ui_scale
+        combined = self.combined
+        total_width = round(COMBINED_WIDTH / scale) if combined else round(STATUS_WIDTH / scale) + round(BUTTON_WIDTH / scale)
+        panel_height = round((COMBINED_HEIGHT if combined else PANEL_HEIGHT) / scale)
+        self.panel_size = (total_width, panel_height)
+        self.resize_panel(*self.panel_size)
+
+        self.status_canvas = (root.make_canvas if hasattr(root, 'native_hwnd') else lambda **options: tk.Canvas(root, **options))(
+            width=total_width, height=panel_height, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0,
+        )
+        canvas = self.status_canvas
+        canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        background = _rounded_rectangle(canvas, 0, 0, total_width, panel_height, round(18 / scale),
+                                        fill=PANEL_BG, outline=PANEL_BORDER, width=1)
+        dot = (16, 12, 46, 42) if combined else (
+            14, (PANEL_HEIGHT - INDICATOR_DIAMETER) / 2, 14 + INDICATOR_DIAMETER, (PANEL_HEIGHT + INDICATOR_DIAMETER) / 2)
+        self.state_dot = canvas.create_oval(*(round(value / scale) for value in dot), fill=SIGNAL_COLORS['green'], outline='')
+        self.state_count = canvas.create_text(
+            round((dot[0] + dot[2]) / 2 / scale), round((dot[1] + dot[3]) / 2 / scale),
+            text='', fill=PANEL_BG if combined else '#FFFFFF',
+            font=('Microsoft YaHei UI', -max(9, round((12 if combined else 18) / scale)), 'bold'),
+        )
+        text_left = round((56 if combined else TEXT_LEFT) / scale)
+        self.state_item = canvas.create_text(
+            text_left, round((26 if combined else 24) / scale),
+            text='正在读取账本…', anchor='w', fill=PANEL_FG,
+            font=('Microsoft YaHei UI', -max(9, round((17 if combined else 13) / scale)), 'bold'),
+        )
+        self.detail_item = canvas.create_text(
+            text_left, round((75 if combined else 51) / scale), text='', anchor='w', fill=PANEL_MUTED,
+            font=('Microsoft YaHei UI', -max(8, round((12 if combined else 11) / scale))),
+        )
+
+        self.button_canvas = canvas
+        self.button_rects = []
+        self.button_texts = []
+        labels = ['暂停', '终止', '招呼报告', '副屏', '回复当前窗口', '回复设置', '回复报告'] if combined else ['暂停', '结束', '查看报告', '主屏']
+        actions = [self.pause_or_resume, self.stop, self.open_report, self.toggle_display]
+        if combined:
+            self.reply_item = canvas.create_text(
+                text_left, round(53 / scale), text='', anchor='w', fill='#9DE8DB',
+                font=('Microsoft YaHei UI', -max(9, round(13 / scale))),
+            )
+            actions.extend((lambda: self.send_combined_command('reply_current'),
+                            lambda: self.send_combined_command('settings'),
+                            lambda: self.send_combined_command('reply_report')))
+            inset = round(16 / scale)
+            gap = max(3, round(8 / scale))
+            button_y = round(96 / scale)
+            button_height = round(37 / scale)
+            available = total_width - inset * 2 - gap * (len(labels) - 1)
+            positions = [inset + round(available * index / len(labels)) + gap * index for index in range(len(labels))]
+            widths = [round(available * (index + 1) / len(labels)) - round(available * index / len(labels)) for index in range(len(labels))]
+        else:
+            geometry = button_geometry(scale)
+            button_y, button_height, widths = geometry['y'], geometry['height'], geometry['widths']
+            first = round(STATUS_WIDTH / scale) + geometry['x']
+            positions = [first + sum(widths[:index]) + geometry['gap'] * index for index in range(len(labels))]
+        self.button_enabled = [False] + [True] * (len(labels) - 1)
+        for index, (label, left, width, action) in enumerate(zip(labels, positions, widths, actions)):
+            self.add_button(index, label, left, button_y, width, button_height, action)
+
+        if combined:
+            self.expanded_items = (background, self.state_dot, self.state_count, self.state_item,
+                                   self.detail_item, self.reply_item, *self.button_rects, *self.button_texts)
+            self.edge_width = max(1, round(EDGE_WIDTH / scale))
+            self.edge_height = max(6, round(EDGE_HEIGHT / scale))
+            self.edge_signal_width = max(10, round(EDGE_SIGNAL_WIDTH / scale))
+            start = self.edge_signal_width + 2
+            self.edge_track = canvas.create_rectangle(0, 0, self.edge_width, self.edge_height, fill=EDGE_TRACK, outline='')
+            self.edge_signal = canvas.create_rectangle(0, 0, self.edge_signal_width, self.edge_height,
+                                                       fill=SIGNAL_COLORS['yellow'], outline='')
+            self.edge_progress = canvas.create_rectangle(start, 0, start, self.edge_height, fill=EDGE_PROGRESS, outline='')
+            self.edge_items = (self.edge_track, self.edge_signal, self.edge_progress)
+            self.edge_progress_width = 0
+            canvas.bind('<Enter>', self.expand_edge)
+            canvas.bind('<Button-1>', self.expand_edge)
+            canvas.bind('<Leave>', self.defer_collapse)
+            self.show_edge(True)
+
+    def add_button(self, index, label, left, top, width, height, action):
+        scale = self.ui_scale
+        right = left + width
+        tag = f'button-{index}'
+        radius = round((10 if self.combined else 12) / scale)
+        rect = _rounded_rectangle(self.button_canvas, left, top, right, top + height, radius,
+                                  fill=BUTTON_BG, outline=BUTTON_BORDER, width=1, tags=(tag,))
+        text = self.button_canvas.create_text(
+            (left + right) / 2, top + height / 2, text=label, fill='#F4F7FA',
+            font=('Microsoft YaHei UI', -max(8, round((13 if self.combined else 11) / scale))), tags=(tag,),
+        )
+        self.button_rects.append(rect)
+        self.button_texts.append(text)
+        self.button_canvas.tag_bind(tag, '<Enter>', lambda _e: self._hover_button(index, True))
+        self.button_canvas.tag_bind(tag, '<Leave>', lambda _e: self._hover_button(index, False))
+        self.button_canvas.tag_bind(tag, '<Button-1>', lambda _e: action() if self.button_enabled[index] else None)
+
+    def resize_panel(self, width, height):
+        left = max(0, (self.root.winfo_screenwidth() - width) // 2)
+        top = 0 if self.combined else round(PANEL_TOP / self.ui_scale)
+        self.root.geometry(f'{width}x{height}+{left}+{top}')
+        if self.combined:
+            pin_overlay_to_primary(self.root, self.root)
+
+    def show_edge(self, collapsed):
+        self.edge_collapsed = collapsed
+        canvas = self.status_canvas
+        for item in self.expanded_items:
+            canvas.itemconfigure(item, state='hidden' if collapsed else 'normal')
+        for item in self.edge_items:
+            visible = collapsed and (item != self.edge_progress or self.edge_progress_width > 0)
+            canvas.itemconfigure(item, state='normal' if visible else 'hidden')
+        self.resize_panel(*(self.edge_width, self.edge_height) if collapsed else self.panel_size)
+
+    def expand_edge(self, _event=None):
+        if self.edge_timer is not None:
+            self.root.after_cancel(self.edge_timer)
+            self.edge_timer = None
+        if self.edge_collapsed:
+            self.show_edge(False)
+
+    def defer_collapse(self, _event=None):
+        if not self.edge_collapsed and self.edge_timer is None:
+            self.edge_timer = self.root.after(EDGE_COLLAPSE_DELAY_MS, self.collapse_edge)
+
+    def collapse_edge(self):
+        self.edge_timer = None
+        if not self.edge_collapsed:
+            self.show_edge(True)
+
+    def update_edge(self, signal, progress):
+        self.status_canvas.itemconfigure(self.edge_signal, fill=SIGNAL_COLORS[signal])
+        start = self.edge_signal_width + 2
+        self.edge_progress_width = round((self.edge_width - start) * (progress or 0))
+        self.status_canvas.coords(self.edge_progress, start, 0, start + self.edge_progress_width, self.edge_height)
+        self.status_canvas.itemconfigure(
+            self.edge_progress, state='normal' if self.edge_collapsed and self.edge_progress_width else 'hidden',
+        )
+
     def _hover_button(self, index: int, hovering: bool) -> None:
         enabled = self.button_enabled[index]
         self.button_canvas.configure(cursor="hand2" if enabled else "")
         fill = BUTTON_ACTIVE_BG if enabled and hovering else (BUTTON_BG if enabled else BUTTON_DISABLED_BG)
+        if self.combined:
+            if hovering:
+                self.hovered_buttons.add(index)
+            else:
+                self.hovered_buttons.discard(index)
         if index==3 and enabled:
             fill=DISPLAY_BUTTON_COLORS[self.display_button['color']][bool(hovering)]
         self.button_canvas.itemconfigure(self.button_rects[index], fill=fill)
@@ -603,6 +794,9 @@ class ProgressWindow:
             self.display_notice='演示模式不移动真实 Codex 窗口。'
             self.display_notice_until=time.monotonic()+8
             self.refresh()
+            return
+        if self.combined:
+            self.send_combined_command('toggle_display')
             return
         self.switching_display=True
         self.display_result=None
@@ -646,11 +840,102 @@ class ProgressWindow:
             db.close()
         self.refresh()
 
+    def send_combined_command(self, action):
+        now = time.monotonic()
+        if self.last_command and self.last_command[0] == action and now - self.last_command[1] < 1:
+            return
+        try:
+            from combined_run import submit_command
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                result = submit_command(self.run_id, action, db=db)
+            self.last_command = (action, now)
+            if result.get('state') == 'stopped' and action != 'stop':
+                self.display_notice = '任务正在终止'
+            else:
+                self.display_notice = COMBINED_COMMAND_LABELS[action]
+            self.display_notice_until = now + 3
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.display_notice = f'操作未能排队 · {exc}'
+            self.display_notice_until = now + 5
+        self.refresh()
+
+    def refresh_combined(self):
+        reply = read_combined_snapshot(self.combined_path)
+        if reply['mode'] == 'stopped':
+            self.wake.close()
+            self.root.destroy()
+            return
+        canvas = self.status_canvas
+        label, signal, eta, progress = combined_status(reply)
+        detail = str(reply.get('detail') or '').replace('\n', ' ')
+        state = None
+        try:
+            data = self.read()
+            state = data['state']
+            self.wake.set_running(state in ('running', 'draining') and reply['mode'] not in ('paused', 'blocked'))
+            if reply['mode'] == 'greeting':
+                greet_color, _ = indicator(data)
+                if greet_color == 'red' or greet_color == 'yellow' and signal == 'green':
+                    signal = greet_color
+                    detail = data.get('foreground_label') or data.get('error') or detail
+                detail = detail or data.get('current_step', '')
+            judged = data.get('daily_judged')
+            viewed = data.get('daily_resume_viewed')
+            greeting = (f"本次招呼 {data['sent']} / {data['target']} · 今日判断 "
+                        f"{judged if judged is not None else '—'} 人 · 今日查看 "
+                        f"{viewed if viewed is not None else '—'} 人")
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                try:
+                    self.display_button = display_switch.button_state(db, self.run_id)
+                except (OSError, ValueError):
+                    pass  # A click queues a move for the bound display owner.
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.wake.close()
+            label, signal, greeting = '读取账本失败', 'red', str(exc)
+        if time.monotonic() < self.display_notice_until:
+            greeting = self.display_notice
+        pending = nonnegative_number(reply.get('pending'))
+        canvas.itemconfigure(self.state_item, text=' · '.join(part for part in (label, detail) if part))
+        canvas.itemconfigure(self.detail_item, text=greeting)
+        reply_metrics = combined_metrics(reply, eta)
+        canvas.itemconfigure(self.reply_item, text=reply_metrics)
+        canvas.itemconfigure(self.state_dot, fill=SIGNAL_COLORS[signal])
+        canvas.itemconfigure(self.state_count, text='' if not pending else '99+' if pending > 99 else str(int(pending)))
+        self.update_edge(signal, progress)
+        self.root.title(f'自动打招呼与回复 · {label} · {reply_metrics}')
+        self.pause_enabled = state in ('running', 'draining', 'paused')
+        display_state = self.display_button
+        labels = ['继续' if state == 'paused' or reply['mode'] == 'paused' else '暂停',
+                  '终止', '招呼报告', display_state['label'], '回复当前窗口', '回复设置', '回复报告']
+        self.button_enabled = [self.pause_enabled, True, True, True,
+                               reply['mode'] in ('greeting', 'reply', 'quiet', 'listening'), True, True]
+        if reply['mode'] == 'stopping' or state == 'stopped':
+            labels[1] = '收尾中…'
+            self.button_enabled = [False] * len(labels)
+        for index, text in enumerate(labels):
+            enabled = self.button_enabled[index]
+            hovering = index in self.hovered_buttons
+            fill = BUTTON_DISABLED_BG
+            text_color = PANEL_MUTED
+            if index == 3 and enabled:
+                fill = DISPLAY_BUTTON_COLORS[display_state['color']][hovering]
+                text_color = PANEL_BG
+            elif enabled:
+                fill = BUTTON_ACTIVE_BG if hovering else BUTTON_BG
+                text_color = '#F4F7FA'
+            self.button_canvas.itemconfigure(self.button_rects[index], fill=fill)
+            self.button_canvas.itemconfigure(self.button_texts[index], text=text, fill=text_color)
+        pin_overlay_to_primary(self.root, self.button_window)
+        self.timer = self.root.after(1000, self.refresh)
+
     def refresh(self) -> None:
         if getattr(self,'terminating',False):return
         if self.timer is not None:
             self.root.after_cancel(self.timer)
             self.timer = None
+        if self.combined:
+            self.refresh_combined()
+            return
         if not self.demo and not self.message_poll_busy and time.monotonic()-self.last_message_poll >= 15:
             self.last_message_poll = time.monotonic()
             self.message_poll_busy = True
@@ -744,6 +1029,14 @@ class ProgressWindow:
         self.timer = self.root.after(1000, self.refresh)
 
     def pause_or_resume(self) -> None:
+        if self.combined:
+            try:
+                paused = self.read()['state'] == 'paused' or read_combined_snapshot(self.combined_path)['mode'] == 'paused'
+            except (OSError, ValueError, sqlite3.Error):
+                self.refresh()
+                return
+            self.send_combined_command('resume' if paused else 'pause')
+            return
         if getattr(self,'terminating',False) or getattr(self,'pausing',False) or self.read()['state']!='running':return
         try:
             self.pausing=True
@@ -851,6 +1144,9 @@ class ProgressWindow:
                 messagebox.showinfo('Excel 待同步','任务已结束，但 Excel 报表尚未同步完成，暂时无法打开。')
 
     def stop(self) -> None:
+        if self.combined:
+            self.send_combined_command('stop')
+            return
         try:
             import virtual_display
             virtual_display.release_all()

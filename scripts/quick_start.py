@@ -205,6 +205,8 @@ def main():
                     created=json.loads(out.getvalue())
                     if created['state']!='started':
                         print(json.dumps(created,ensure_ascii=False));return
+                    import combined_run
+                    combined_run.enable(db, created['run_id'], plan['company'], plan['position'])
                     plan['run']=created;plan['state']='started'
                     startup_plan.complete(plan,'start_direct_run' if args.start_direct else 'wait_for_manual_filters_and_reply_1')
     plan['pending_startup_actions']=[action for action in plan.get('next_actions',[]) if action not in plan.get('startup_completed',[])]
