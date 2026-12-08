@@ -136,7 +136,7 @@ def managed_name(name: str) -> bool:
         return False
     if len(path.parts) > 1 and path.parts[0] == 'profiles':
         return False
-    return name in {vdd_installer.INSTALLER_PATH, 'scripts/combined_reply/backend/scripts/reply_report.html'} or name in TOP_FILES or (len(path.parts) > 1 and path.parts[0] in MANAGED_DIRS
+    return name == vdd_installer.INSTALLER_PATH or name in TOP_FILES or (len(path.parts) > 1 and path.parts[0] in MANAGED_DIRS
                                 and path.suffix in SUFFIXES and '__pycache__' not in path.parts)
 
 

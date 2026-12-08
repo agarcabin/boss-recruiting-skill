@@ -81,6 +81,13 @@ class BundledCredentialTests(unittest.TestCase):
 
 
 class StateTests(unittest.TestCase):
+    def test_reply_report_template_uses_updater_compatible_resource_name(self):
+        scripts_dir = Path(__file__).resolve().parent / 'combined_reply' / 'backend' / 'scripts'
+        template = scripts_dir / 'reply_report_template.txt'
+        self.assertTrue(template.is_file())
+        self.assertFalse((scripts_dir / 'reply_report.html').exists())
+        self.assertIn('<!doctype html>', template.read_text(encoding='utf-8'))
+
     def test_parked_state_carries_handoff_capability(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

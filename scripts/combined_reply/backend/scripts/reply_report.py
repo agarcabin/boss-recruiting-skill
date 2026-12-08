@@ -89,7 +89,7 @@ def report_payload(records_root, state_dir=None):
 
 def build_snapshot_html(records_root, state_dir=None):
     """Return one self-contained HTML page with the report data embedded."""
-    template = Path(__file__).with_name('reply_report.html').read_text(encoding='utf-8')
+    template = Path(__file__).with_name('reply_report_template.txt').read_text(encoding='utf-8')
     if STATIC_MARKER not in template:
         raise RuntimeError('report_embed_marker_missing')
     data = report_payload(records_root, state_dir)
@@ -148,7 +148,7 @@ class ReportHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split('?', 1)[0]
         if path in ('/', '/index.html'):
-            template = Path(__file__).with_name('reply_report.html').read_bytes()
+            template = Path(__file__).with_name('reply_report_template.txt').read_bytes()
             self._send(200, template, 'text/html; charset=utf-8')
             return
         if path == '/api/data':
